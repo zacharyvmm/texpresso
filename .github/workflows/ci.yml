@@ -106,8 +106,11 @@ jobs:
       - name: Run tests – Rerun (editor commands + on-demand convergence)
         run: make test-rerun || echo "fail" > rerun.status
 
-      - name: Run tests – BibTeX (automatic bibliography convergence)
-        run: make test-bibtex || echo "fail" > bibtex.status
+      - name: Run tests – BibTeX with TeX Live
+        run: make test-bibtex-texlive || echo "fail" > bibtex-texlive.status
+
+      - name: Run tests – BibTeX with Tectonic
+        run: make test-bibtex-tectonic || echo "fail" > bibtex-tectonic.status
 
       - name: Report summary
         if: always()
@@ -123,7 +126,8 @@ jobs:
           [ ! -f register.status ]    && pass=$((pass+1)) || fail=$((fail+1))
           [ ! -f lookup-file.status ] && pass=$((pass+1)) || fail=$((fail+1))
           [ ! -f rerun.status ]       && pass=$((pass+1)) || fail=$((fail+1))
-          [ ! -f bibtex.status ]      && pass=$((pass+1)) || fail=$((fail+1))
+          [ ! -f bibtex-texlive.status ]  && pass=$((pass+1)) || fail=$((fail+1))
+          [ ! -f bibtex-tectonic.status ] && pass=$((pass+1)) || fail=$((fail+1))
           echo "Passed: $pass" >> "$GITHUB_STEP_SUMMARY"
           echo "Failed: $fail"  >> "$GITHUB_STEP_SUMMARY"
           [ $fail -eq 0 ]
