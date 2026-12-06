@@ -1,8 +1,51 @@
 #ifndef BASE64_H_
 #define BASE64_H_
 
+#include <stddef.h>
+#include <stdint.h>
+
+// Encode len bytes from src into dst (must hold at least ((len + 2) / 3) * 4 + 1 bytes).
+// Returns the number of encoded characters written (excluding the trailing NUL).
+static inline size_t base64_encode(const unsigned char *src, size_t len, char *dst)
+{
+  static const char table[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+  size_t i = 0, out = 0;
+  while (i + 3 <= len)
+  {
+    uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8) | src[i + 2];
+    dst[out++] = table[(v >> 18) & 0x3F];
+    dst[out++] = table[(v >> 12) & 0x3F];
+    dst[out++] = table[(v >> 6) & 0x3F];
+    dst[out++] = table[v & 0x3F];
+    i += 3;
+  }
+
+  size_t rem = len - i;
+  if (rem == 1)
+  {
+    uint32_t v = (uint32_t)src[i] << 16;
+    dst[out++] = table[(v >> 18) & 0x3F];
+    dst[out++] = table[(v >> 12) & 0x3F];
+    dst[out++] = '=';
+    dst[out++] = '=';
+  }
+  else if (rem == 2)
+  {
+    uint32_t v = ((uint32_t)src[i] << 16) | ((uint32_t)src[i + 1] << 8);
+    dst[out++] = table[(v >> 18) & 0x3F];
+    dst[out++] = table[(v >> 12) & 0x3F];
+    dst[out++] = table[(v >> 6) & 0x3F];
+    dst[out++] = '=';
+  }
+
+  dst[out] = '\0';
+  return out;
+}
+
 // Decode base64 in-place. Returns decoded length, or -1 on error.
-static int base64_decode(unsigned char *data, int len)
+static inline int base64_decode(unsigned char *data, int len)
 {
   static const unsigned char table[256] = {
     ['A']=0,  ['B']=1,  ['C']=2,  ['D']=3,  ['E']=4,  ['F']=5,  ['G']=6,

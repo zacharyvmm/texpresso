@@ -26,6 +26,7 @@
 #define DRIVER_H_
 
 #include <stdbool.h>
+#include <stdio.h>
 #include <SDL2/SDL.h>
 #include <mupdf/fitz/context.h>
 #include "renderer.h"
@@ -65,6 +66,7 @@ struct persistent_state {
 
   SDL_Window *window;
   SDL_Renderer *renderer;
+  FILE *kitty_out;
   fz_context *ctx;
 
   const char *exe_path, *doc_path, *doc_name, *inclusion_path;

@@ -39,6 +39,7 @@
 #include "prot_parser.h"
 #include "editor.h"
 #include "base64.h"
+#include "kitty.h"
 
 struct persistent_state *pstate;
 
@@ -104,6 +105,7 @@ typedef struct {
   txp_renderer *doc_renderer;
   SDL_Renderer *sdl_renderer;
   SDL_Window *window;
+  kitty_state *kitty;
 
   int page;
   int need_synctex;
@@ -128,7 +130,15 @@ static void render(fz_context *ctx, ui_state *ui)
   SDL_SetRenderDrawColor(ui->sdl_renderer, 0, 0, 0, 255);
   SDL_RenderClear(ui->sdl_renderer);
   txp_renderer_render(ctx, ui->doc_renderer);
-  SDL_RenderPresent(ui->sdl_renderer);
+  if (ui->kitty)
+  {
+    if (txp_renderer_get_contents(ctx, ui->doc_renderer))
+      kitty_present(ui->kitty, ui->sdl_renderer, pstate->kitty_out);
+  }
+  else
+  {
+    SDL_RenderPresent(ui->sdl_renderer);
+  }
 }
 
 struct repaint_on_resize_env
@@ -1027,12 +1037,24 @@ static void interpret_command(struct persistent_state *ps,
     {
       float x = cmd.move_window.x, y = cmd.move_window.y,
             w = cmd.move_window.w, h = cmd.move_window.h;
-      int x0 = x, y0 = y;
-      SDL_SetWindowPosition(ui->window, x, y);
-      SDL_GetWindowPosition(ui->window, &x0, &y0);
-      SDL_SetWindowSize(ui->window, w + x - x0, h + y - y0);
-      fprintf(stderr, "[command] move-window %f %f %f %f (pos: %d %d)\n",
-              x, y, w, h, x0, y0);
+      if (ps->kitty_out)
+      {
+        if (w > 0 && h > 0)
+        {
+          SDL_SetWindowSize(ui->window, (int)w, (int)h);
+          schedule_event(RENDER_EVENT);
+        }
+        fprintf(stderr, "[command] move-window %f %f %f %f (kitty)\n", x, y, w, h);
+      }
+      else
+      {
+        int x0 = x, y0 = y;
+        SDL_SetWindowPosition(ui->window, x, y);
+        SDL_GetWindowPosition(ui->window, &x0, &y0);
+        SDL_SetWindowSize(ui->window, w + x - x0, h + y - y0);
+        fprintf(stderr, "[command] move-window %f %f %f %f (pos: %d %d)\n",
+                x, y, w, h, x0, y0);
+      }
     }
     break;
 
@@ -1040,14 +1062,26 @@ static void interpret_command(struct persistent_state *ps,
     {
       float x = cmd.move_window.x, y = cmd.move_window.y,
             w = cmd.move_window.w, h = cmd.move_window.h;
-      int x0 = x, y0 = y;
-      SDL_SetWindowBordered(ui->window, SDL_FALSE);
-      SDL_SetWindowAlwaysOnTop(ui->window, SDL_TRUE);
-      SDL_SetWindowPosition(ui->window, x, y);
-      SDL_GetWindowPosition(ui->window, &x0, &y0);
-      SDL_SetWindowSize(ui->window, w + x - x0, h + y - y0);
-      fprintf(stderr, "[command] map-window %f %f %f %f (pos: %d %d)\n",
-              x, y, w, h, x0, y0);
+      if (ps->kitty_out)
+      {
+        if (w > 0 && h > 0)
+        {
+          SDL_SetWindowSize(ui->window, (int)w, (int)h);
+          schedule_event(RENDER_EVENT);
+        }
+        fprintf(stderr, "[command] map-window %f %f %f %f (kitty)\n", x, y, w, h);
+      }
+      else
+      {
+        int x0 = x, y0 = y;
+        SDL_SetWindowBordered(ui->window, SDL_FALSE);
+        SDL_SetWindowAlwaysOnTop(ui->window, SDL_TRUE);
+        SDL_SetWindowPosition(ui->window, x, y);
+        SDL_GetWindowPosition(ui->window, &x0, &y0);
+        SDL_SetWindowSize(ui->window, w + x - x0, h + y - y0);
+        fprintf(stderr, "[command] map-window %f %f %f %f (pos: %d %d)\n",
+                x, y, w, h, x0, y0);
+      }
     }
     break;
 
@@ -1241,6 +1275,7 @@ bool texpresso_main(struct persistent_state *ps)
 
   ui->sdl_renderer = ps->renderer;
   ui->doc_renderer = txp_renderer_new(ps->ctx, ui->sdl_renderer);
+  ui->kitty = ps->kitty_out ? kitty_new() : NULL;
 
   if (ps->initial.initialized)
   {
@@ -1715,6 +1750,13 @@ bool texpresso_main(struct persistent_state *ps)
   ps->initial.display_list = txp_renderer_get_contents(ps->ctx, ui->doc_renderer);
   if (ps->initial.display_list)
     fz_keep_display_list(ps->ctx, ps->initial.display_list);
+
+  if (ui->kitty)
+  {
+    if (!reload)
+      kitty_clear(ps->kitty_out);
+    kitty_free(ui->kitty);
+  }
 
   txp_renderer_free(ps->ctx, ui->doc_renderer);
   send(destroy, ui->eng, ps->ctx);

@@ -22,8 +22,10 @@
  * IN THE SOFTWARE.
  */
 
+#include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <mupdf/fitz.h>
 #include "logo.h"
 #include "driver.h"
@@ -106,7 +108,7 @@ static void usage(void)
 {
   fprintf(stderr,
           "Usage: texpresso [-I path]* [-json] [-lines] [-texlive] [-tectonic] "
-          "[-test-initialize] [-stream] root_file.tex\n");
+          "[-test-initialize] [-stream] [-kitty-tty path] root_file.tex\n");
   fprintf(stderr,
           " -I path    Add a path to included directories. \n"
           "    Files are looked up relative to document directory and all "
@@ -125,6 +127,8 @@ static void usage(void)
           " -test-initialize  Run a single cycle for test purposes\n");
   fprintf(stderr,
           " -stream   Skip filesystem lookups; files are pushed via editor commands\n");
+  fprintf(stderr,
+          " -kitty-tty path  Render frames via Kitty graphics protocol to the given TTY\n");
 }
 
 int main(int argc, const char **argv)
@@ -152,6 +156,7 @@ int main(int argc, const char **argv)
   fprintf(stderr, "[info] executable path: %s\n", exe_path);
 
   const char *doc_arg = NULL;
+  const char *kitty_tty = NULL;
   enum editor_protocol protocol = EDITOR_SEXP;
   bool line_output = 0;
   bool use_tectonic = 0;
@@ -200,6 +205,17 @@ int main(int argc, const char **argv)
       else if (strcmp(arg, "-stream") == 0)
       {
         stream_mode = 1;
+      }
+      else if (strcmp(arg, "-kitty-tty") == 0)
+      {
+        i += 1;
+        if (i == argc)
+        {
+          fprintf(stderr, "[error] Expecting a path after -kitty-tty\n");
+          usage();
+          exit(1);
+        }
+        kitty_tty = argv[i];
       }
       else
       {
@@ -277,6 +293,32 @@ int main(int argc, const char **argv)
   fprintf(stderr, "[info] document path: %s\n", doc_path);
   fprintf(stderr, "[info] document name: %s\n", doc_name);
 
+  FILE *kitty_out = NULL;
+  int win_w = 700, win_h = 900;
+  if (kitty_tty)
+  {
+    int kitty_fd = open(kitty_tty, O_WRONLY | O_NOCTTY);
+    if (kitty_fd < 0)
+    {
+      perror("opening kitty tty");
+      exit(1);
+    }
+    struct winsize ws;
+    if (ioctl(kitty_fd, TIOCGWINSZ, &ws) == 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0)
+    {
+      win_w = ws.ws_xpixel;
+      win_h = ws.ws_ypixel;
+    }
+    kitty_out = fdopen(kitty_fd, "wb");
+    if (!kitty_out)
+    {
+      perror("fdopen kitty tty");
+      close(kitty_fd);
+      exit(1);
+    }
+    fprintf(stderr, "[info] kitty output: %s (%dx%d)\n", kitty_tty, win_w, win_h);
+  }
+
   if (chdir(doc_path) == -1)
   {
     perror("chdir to document path");
@@ -287,6 +329,9 @@ int main(int argc, const char **argv)
   fz_register_document_handlers(ctx);
 
   bool init = 0;
+
+  if (kitty_out)
+    SDL_SetHint(SDL_HINT_VIDEODRIVER, "dummy");
 
   //Initialize SDL
   if (init == 0 && SDL_Init(SDL_INIT_VIDEO) < 0)
@@ -306,11 +351,15 @@ int main(int argc, const char **argv)
   SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
 #endif
 
+  Uint32 window_flags = kitty_out
+    ? (SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE)
+    : (SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE);
+
   SDL_Window *window;
   window = SDL_CreateWindow(window_title,
     SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-    700, 900,
-    SDL_WINDOW_SHOWN | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE
+    win_w, win_h,
+    window_flags
   );
 
   if (window == NULL)
@@ -319,25 +368,38 @@ int main(int argc, const char **argv)
     abort();
   }
 
-  SDL_Surface *logo = texpresso_logo();
-  fprintf(stderr, "texpresso logo: %dx%d\n", logo->w, logo->h);
+  if (!kitty_out)
+  {
+    SDL_Surface *logo = texpresso_logo();
+    fprintf(stderr, "texpresso logo: %dx%d\n", logo->w, logo->h);
 #ifndef __APPLE__
-  // SDL_SetWindowIcon on macOS calls [NSApp setApplicationIconImage:]
-  // which scales the image to fill the Dock cell, ignoring transparent
-  // padding. On macOS we rely on the .app bundle's AppIcon.icns instead
-  // (see scripts/build-macos-app.sh).
-  SDL_SetWindowIcon(window, logo);
+    // SDL_SetWindowIcon on macOS calls [NSApp setApplicationIconImage:]
+    // which scales the image to fill the Dock cell, ignoring transparent
+    // padding. On macOS we rely on the .app bundle's AppIcon.icns instead
+    // (see scripts/build-macos-app.sh).
+    SDL_SetWindowIcon(window, logo);
 #endif
-  SDL_FreeSurface(logo);
+    SDL_FreeSurface(logo);
+  }
+
+  Uint32 renderer_flags = kitty_out
+    ? SDL_RENDERER_SOFTWARE
+    : (SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE);
 
   SDL_Renderer *renderer;
-  renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_TARGETTEXTURE);
+  renderer = SDL_CreateRenderer(window, -1, renderer_flags);
+  if (renderer == NULL)
+  {
+    fprintf(stderr, "Renderer could not be created! SDL_Error: %s\n", SDL_GetError());
+    abort();
+  }
 
   struct persistent_state pstate = {
       .initial = {0,},
       .protocol = protocol,
       .window = window,
       .renderer = renderer,
+      .kitty_out = kitty_out,
       .ctx = ctx,
       .exe_path = exe_path,
       .doc_path = doc_path,
@@ -374,6 +436,8 @@ int main(int argc, const char **argv)
   SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);
   SDL_Quit();
+  if (kitty_out)
+    fclose(kitty_out);
   fz_drop_context(ctx);
 
   return exit_code;
