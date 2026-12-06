@@ -33,6 +33,7 @@
 #include "providers.h"
 #include "renderer.h"
 #include "engine.h"
+#include "bibtex.h"
 #include "driver.h"
 #include "synctex.h"
 #include "vstack.h"
@@ -852,11 +853,9 @@ static void interpret_open(struct persistent_state *ps,
     e->edit_data = fz_new_buffer_from_copied_data(ps->ctx, data, size);
     e->edit_data_from_convergence = false;
     e->edit_data_from_bibtex = false;
-    size_t plen = strlen(path);
-    bool is_bib = (plen > 4 && (strcmp(path + plen - 4, ".bib") == 0 || strcmp(path + plen - 4, ".bst") == 0));
     if (e->fs_data)
       changed = find_diff(e->fs_data, data, size);
-    else if (e->seen >= 0 || is_bib)
+    else if (e->seen >= 0 || bibtex_is_dep_path(path))
       changed = 0;
   }
 
@@ -1367,10 +1366,11 @@ bool texpresso_main(struct persistent_state *ps)
       bool aux_ready = !send(is_finishing, ui->eng)
                        && send(aux_dirty, ui->eng);
       bool bib_pending = send(bib_pending, ui->eng);
-      if ((ps->rerun_once_pending && aux_ready) ||
-          (!ps->paused && bib_pending && !initial_bib_done))
+      bool run_on_demand = ps->rerun_once_pending && aux_ready;
+      bool run_initial_bib = !ps->paused && bib_pending && !initial_bib_done;
+      if (run_on_demand || run_initial_bib)
       {
-        if (ps->rerun_once_pending && aux_ready)
+        if (run_on_demand)
         {
           ps->rerun_once_pending = false;
           fprintf(stderr, "[rerun] on-demand: finishing pass\n");
