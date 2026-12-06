@@ -33,6 +33,7 @@
 #include <sys/socket.h>
 #include <signal.h>
 #include "engine.h"
+#include "bibtex.h"
 #include "incdvi.h"
 #include "mydvi.h"
 #include "state.h"
@@ -102,6 +103,7 @@ struct tex_engine
 
   bool aux_dirty;
   bool finishing;
+  bibtex_state_t bibtex;
 };
 
 // Backtrackable process state & VFS representation
@@ -819,7 +821,10 @@ static void answer_query(fz_context *ctx, struct tex_engine *self, query_t *q)
       else if (self->st.stdout.entry == e)
         editor_append(BUF_OUT, output_data(e), pos);
       else
+      {
         self->aux_dirty = true;
+        bibtex_observe_aux(&self->bibtex, e);
+      }
       a.tag = A_DONE;
       channel_write_answer(self->c, p->fd, &a);
       break;
@@ -987,6 +992,7 @@ static void rollback_processes(fz_context *ctx, struct tex_engine *self, int rev
 {
   self->deferred.active = false;
   clear_convergence_stash(ctx, self);
+  bibtex_on_rollback(&self->bibtex);
 
   fprintf(
     stderr,
@@ -1408,12 +1414,42 @@ static void rollback_add_change(fz_context *ctx, struct tex_engine *self, fileen
   self->rollback.offset = changed;
 }
 
+static bibtex_env_t make_bibtex_env(const struct tex_engine *self)
+{
+  bibtex_env_t env = {
+    .fs = self->fs,
+    .doc_name = self->name,
+    .inclusion_path = self->inclusion_path,
+    .use_texlive = self->use_texlive,
+    .stream_mode = self->stream_mode,
+  };
+  return env;
+}
+
+static void sync_viewer_after_pop(fz_context *ctx, struct tex_engine *self)
+{
+  if (self->st.document.entry)
+    incdvi_update(ctx, self->dvi, self->st.document.entry->saved.data);
+  else
+    incdvi_reset(self->dvi);
+
+  if (self->st.synctex.entry)
+    synctex_update(ctx, self->stex, self->st.synctex.entry->saved.data);
+  else
+    synctex_rollback(ctx, self->stex, 0);
+
+  editor_truncate(BUF_OUT, output_data(self->st.stdout.entry));
+  editor_truncate(BUF_LOG, output_data(self->st.log.entry));
+}
+
 static void engine_notify_file_changes(txp_engine *_self,
                                        fz_context *ctx,
                                        fileentry_t *entry,
                                        int offset)
 {
   SELF;
+  if (bibtex_on_file_changed(&self->bibtex, entry->path))
+    self->aux_dirty = true;
   rollback_add_change(ctx, self, entry, offset);
 }
 
@@ -1456,6 +1492,12 @@ static bool engine_is_finishing(txp_engine *_self)
   return self->finishing;
 }
 
+static bool engine_bib_pending(txp_engine *_self)
+{
+  SELF;
+  return bibtex_is_pending(&self->bibtex, self->finishing);
+}
+
 // Mark the engine as needing to run to end-of-document. The main loop
 // keeps calling engine_step (because need_advance honours is_finishing),
 // so the engine processes its remaining queries between SDL events —
@@ -1477,9 +1519,13 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
 
   self->finishing = false;
 
-  bool converged = true;
+  bibtex_env_t bib_env = make_bibtex_env(self);
+  enum bibtex_outcome bib_outcome = bibtex_run(ctx, &self->bibtex, &bib_env);
+  bool bbl_changed = (bib_outcome == BIBTEX_UPDATED);
+
+  bool converged = !bbl_changed;
   fileentry_t *e;
-  for (int index = 0; (e = filesystem_scan(self->fs, &index));)
+  for (int index = 0; converged && (e = filesystem_scan(self->fs, &index));)
   {
     if (e->saved.level != FILE_WRITE || !e->saved.data)
       continue;
@@ -1490,18 +1536,14 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
                          && memcmp(e->saved.data->data, e->edit_data->data,
                                    e->saved.data->len) == 0;
     if (!stashed_match)
-    {
       converged = false;
-      break;
-    }
   }
 
   if (converged)
   {
     fprintf(stderr, "[rerun] aux byte-stable, convergence reached\n");
     // Finishing left the latest process dead (fd=-1) at the top of the
-    // snapshot stack. Strip dead processes so get_process() returns a
-    // live snapshot the next user edit can roll back into.
+    // snapshot stack. Strip dead processes and re-sync DVI/SyncTeX state.
     while (self->process_count > 0 && get_process(self)->fd == -1)
       pop_process(ctx, self);
     if (self->process_count == 0)
@@ -1513,7 +1555,13 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
       editor_truncate(BUF_LOG, output_data(self->st.log.entry));
       prepare_process(ctx, self);
     }
+    else
+    {
+      sync_viewer_after_pop(ctx, self);
+    }
     self->aux_dirty = false;
+    if (bib_outcome != BIBTEX_NO_AUX)
+      self->bibtex.converged = true;
     return;
   }
 
@@ -1523,8 +1571,7 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
       continue;
     if (is_system_output(e->path))
       continue;
-    // Don't clobber edit_data the editor pushed (interpret_open sets
-    // edit_data without the convergence flag).
+    // Don't clobber edit_data the editor pushed or BibTeX generated.
     if (e->edit_data && !e->edit_data_from_convergence)
       continue;
     if (e->edit_data)
@@ -1546,6 +1593,20 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
 
   prepare_process(ctx, self);
   self->aux_dirty = false;
+  if (bbl_changed)
+  {
+    self->bibtex.rerun_count++;
+    if (self->bibtex.rerun_count < MAX_BIBTEX_RERUNS)
+      self->finishing = true;
+    else
+    {
+      fprintf(stderr, "[bibtex] reached rerun limit (%d), stopping\n",
+              MAX_BIBTEX_RERUNS);
+      self->bibtex.converged = true;
+    }
+  }
+  else if (bib_outcome != BIBTEX_NO_AUX && self->bibtex.has_run)
+    self->bibtex.converged = true;
 }
 
 static void engine_begin_changes(txp_engine *_self, fz_context *ctx)
@@ -1557,13 +1618,27 @@ static void engine_begin_changes(txp_engine *_self, fz_context *ctx)
 static void engine_detect_changes(txp_engine *_self, fz_context *ctx)
 {
   SELF;
+  bibtex_env_t bib_env = make_bibtex_env(self);
 
   fileentry_t *e;
   for (int index = 0; (e = filesystem_scan(self->fs, &index));)
   {
-    int changed = scan_entry(ctx, self, e);
-    if (changed > -1)
-      rollback_add_change(ctx, self, e, changed);
+    if (e->saved.level >= FILE_READ)
+    {
+      int changed = scan_entry(ctx, self, e);
+      if (changed > -1)
+      {
+        if (bibtex_on_file_changed(&self->bibtex, e->path))
+          self->aux_dirty = true;
+        rollback_add_change(ctx, self, e, changed);
+      }
+    }
+    else if (bibtex_is_dep_path(e->path) &&
+             bibtex_refresh_dep(ctx, &bib_env, e))
+    {
+      if (bibtex_on_file_changed(&self->bibtex, e->path))
+        self->aux_dirty = true;
+    }
   }
 }
 
@@ -1609,6 +1684,21 @@ static fileentry_t *engine_find_file(txp_engine *_self, fz_context *ctx, const c
   return filesystem_lookup_or_create(ctx, self->fs, path);
 }
 
+static char *dup_inclusion_path(fz_context *ctx, const char *inclusion_path)
+{
+  if (!inclusion_path || !inclusion_path[0])
+    return fz_calloc(ctx, 1, 1);
+
+  size_t total = 0;
+  while (inclusion_path[total])
+    total += strlen(inclusion_path + total) + 1;
+  total++;
+
+  char *copy = fz_malloc(ctx, total);
+  memcpy(copy, inclusion_path, total);
+  return copy;
+}
+
 txp_engine *txp_create_tex_engine(fz_context *ctx,
                                   const char *engine_path,
                                   bool use_texlive,
@@ -1622,7 +1712,7 @@ txp_engine *txp_create_tex_engine(fz_context *ctx,
 
   self->name = fz_strdup(ctx, tex_name);
   self->engine_path = fz_strdup(ctx, engine_path);
-  self->inclusion_path = fz_strdup(ctx, inclusion_path ? inclusion_path : "");
+  self->inclusion_path = dup_inclusion_path(ctx, inclusion_path);
   state_init(&self->st);
   self->fs = filesystem_new(ctx);
   self->log = log_new(ctx);
