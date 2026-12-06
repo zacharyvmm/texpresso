@@ -3,7 +3,7 @@
 The process should be started from the editor passing the root TeX file as argument:
 
 ```
-texpressso [-I path]* [-json] [-lines] [-texlive] [-tectonic] [-test-initialize] [-stream] <some-dir>/root.tex
+texpresso [-I path]* [-json] [-lines] [-texlive] [-tectonic] [-test-initialize] [-stream] [-kitty-tty path] <some-dir>/root.tex
 ```
 
 The rest of the communication will happen on stdin/stdout:
@@ -17,6 +17,7 @@ Description of the arguments:
 - `-tectonic`: use Tectonic as TeX distribution.
 - `-test-initialize`: run a single cycle, used only for initialization test.
 - `-stream`: skip filesystem lookups for user files. Files not yet pushed are treated as missing and the engine backtracks when they arrive.
+- `-kitty-tty path`: render frames headlessly (using SDL's dummy video driver) and stream them via the Kitty terminal graphics protocol (`f=24,o=z`) to `path` (such as a Kitty pane's TTY or `/dev/tty`), leaving stdin/stdout for the editor protocol.
 - `-I path`: populate an "include path" in which files should be looked up in priority
 
 The include path is useful if one uses a build system that puts auxiliary files in a dedicated build directory, while the TeX sources are in a separate source directory. In this case, TeXpresso can be started using `texpresso -I build/ source/main.tex`.
