@@ -78,6 +78,7 @@ struct txp_engine_class
   bool (*is_finishing)(txp_engine *self);
   void (*start_finishing)(txp_engine *self);
   void (*finish_convergence)(txp_engine *self, fz_context *ctx);
+  bool (*bib_pending)(txp_engine *self);
 };
 
 #define TXP_ENGINE_DEF_CLASS                                                \
@@ -102,6 +103,7 @@ struct txp_engine_class
   static void engine_start_finishing(txp_engine *_self);                    \
   static void engine_finish_convergence(txp_engine *_self,                  \
                                         fz_context *ctx);                   \
+  static bool engine_bib_pending(txp_engine *_self);                        \
                                                                             \
   static struct txp_engine_class _class = {                                 \
       .destroy = engine_destroy,                                            \
@@ -120,6 +122,7 @@ struct txp_engine_class
       .is_finishing = engine_is_finishing,                                  \
       .start_finishing = engine_start_finishing,                            \
       .finish_convergence = engine_finish_convergence,                      \
+      .bib_pending = engine_bib_pending,                                    \
   }
 
 #endif // GENERIC_ENGINE_H_

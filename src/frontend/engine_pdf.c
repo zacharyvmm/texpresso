@@ -146,6 +146,11 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
 {
 }
 
+static bool engine_bib_pending(txp_engine *_self)
+{
+  return false;
+}
+
 txp_engine *txp_create_pdf_engine(fz_context *ctx, const char *pdf_path)
 {
   fz_document *doc = fz_open_document(ctx, pdf_path);

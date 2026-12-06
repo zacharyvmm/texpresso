@@ -136,6 +136,11 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
 {
 }
 
+static bool engine_bib_pending(txp_engine *_self)
+{
+  return false;
+}
+
 txp_engine *txp_create_dvi_engine(fz_context *ctx, const char *dvi_path, dvi_reshooks hooks)
 {
   fz_buffer *buffer = fz_read_file(ctx, dvi_path);
