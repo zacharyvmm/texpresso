@@ -8,6 +8,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TEXPRESSO="$REPO_DIR/build/texpresso"
 EXTRA_FLAGS=("$@")
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/texpresso-bibtest-XXXXXX")
+WORK_DIR=$(cd "$WORK_DIR" && pwd -P)
 PID=""
 trap 'kill "$PID" 2>/dev/null || true; rm -rf "$WORK_DIR"' EXIT
 

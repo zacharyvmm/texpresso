@@ -47,7 +47,7 @@ enum bibtex_exec_status
 typedef struct
 {
   fileentry_t *entry;
-  const fz_buffer *data;
+  fz_buffer *data;
   char alias[64];
 } staged_ref_t;
 
@@ -231,7 +231,7 @@ static bool is_safe_relpath(const char *path)
 
 static const char *strip_dot_slash(const char *path)
 {
-  if (path[0] == '.' && path[1] == '/')
+  while (path[0] == '.' && path[1] == '/')
   {
     path += 2;
     while (*path == '/')
@@ -240,31 +240,138 @@ static const char *strip_dot_slash(const char *path)
   return path;
 }
 
+static bool join_path(char out[PATH_MAX],
+                      const char *dir,
+                      size_t dir_len,
+                      const char *rel)
+{
+  int written;
+  if (dir_len > 0 && dir[dir_len - 1] == '/')
+    written = snprintf(out, PATH_MAX, "%.*s%s", (int)dir_len, dir, rel);
+  else
+    written = snprintf(out, PATH_MAX, "%.*s/%s", (int)dir_len, dir, rel);
+  return written > 0 && written < PATH_MAX;
+}
+
+static const char *search_tree(const char *dir,
+                               const char *rel,
+                               int depth,
+                               char buffer[PATH_MAX],
+                               struct stat *st)
+{
+  if (join_path(buffer, dir, strlen(dir), rel) && stat(buffer, st) == 0)
+    return buffer;
+  if (depth <= 0)
+    return NULL;
+
+  DIR *dp = opendir(dir);
+  if (!dp)
+    return NULL;
+
+  struct dirent *ent;
+  char child[PATH_MAX];
+  while ((ent = readdir(dp)) != NULL)
+  {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+      continue;
+    if (!join_path(child, dir, strlen(dir), ent->d_name))
+      continue;
+
+    struct stat child_st;
+    if (lstat(child, &child_st) == 0 && S_ISDIR(child_st.st_mode))
+    {
+      const char *found = search_tree(child, rel, depth - 1, buffer, st);
+      if (found)
+      {
+        closedir(dp);
+        return found;
+      }
+    }
+  }
+
+  closedir(dp);
+  return NULL;
+}
+
+static const char *lookup_env_path(const char *env_var,
+                                   const char *rel,
+                                   char buffer[PATH_MAX],
+                                   struct stat *st)
+{
+  const char *env_val = getenv(env_var);
+  if (!env_val || !env_val[0])
+    return NULL;
+
+  const char *cursor = env_val;
+  for (;;)
+  {
+    const char *colon = strchr(cursor, ':');
+    size_t seg_len = colon ? (size_t)(colon - cursor) : strlen(cursor);
+
+    size_t bangs = 0;
+    while (bangs < seg_len && cursor[bangs] == '!')
+      bangs++;
+    const char *dir = cursor + bangs;
+    size_t dir_len = seg_len - bangs;
+
+    bool recursive = dir_len >= 2 &&
+                     dir[dir_len - 1] == '/' &&
+                     dir[dir_len - 2] == '/';
+    while (dir_len > 1 && dir[dir_len - 1] == '/')
+      dir_len--;
+
+    if (dir_len > 0)
+    {
+      if (recursive && dir_len < PATH_MAX)
+      {
+        char base[PATH_MAX];
+        memcpy(base, dir, dir_len);
+        base[dir_len] = '\0';
+        const char *found = search_tree(base, rel, 16, buffer, st);
+        if (found)
+          return found;
+      }
+      else if (join_path(buffer, dir, dir_len, rel) && stat(buffer, st) == 0)
+      {
+        return buffer;
+      }
+    }
+
+    if (!colon)
+      break;
+    cursor = colon + 1;
+  }
+  return NULL;
+}
+
 static const char *lookup_disk_path(const char *inclusion_path,
                                     const char *path,
-                                    char buffer[1024],
+                                    char buffer[PATH_MAX],
                                     struct stat *st)
 {
   if (stat(path, st) == 0)
     return path;
 
-  if (!inclusion_path || !inclusion_path[0] || path[0] == '/')
+  if (path[0] == '/')
     return NULL;
 
   const char *rel = strip_dot_slash(path);
-  const char *dir = inclusion_path;
-  while (*dir)
+  if (inclusion_path && inclusion_path[0])
   {
-    size_t dir_len = strlen(dir);
-    int written;
-    if (dir_len > 0 && dir[dir_len - 1] == '/')
-      written = snprintf(buffer, 1024, "%s%s", dir, rel);
-    else
-      written = snprintf(buffer, 1024, "%s/%s", dir, rel);
-    if (written > 0 && written < 1024 && stat(buffer, st) == 0)
-      return buffer;
-    dir += dir_len + 1;
+    const char *dir = inclusion_path;
+    while (*dir)
+    {
+      size_t dir_len = strlen(dir);
+      if (join_path(buffer, dir, dir_len, rel) && stat(buffer, st) == 0)
+        return buffer;
+      dir += dir_len + 1;
+    }
   }
+
+  if (has_suffix(rel, ".bib"))
+    return lookup_env_path("BIBINPUTS", rel, buffer, st);
+  if (has_suffix(rel, ".bst"))
+    return lookup_env_path("BSTINPUTS", rel, buffer, st);
   return NULL;
 }
 
@@ -286,15 +393,24 @@ static void derive_jobname(const char *doc_name, char *out, size_t out_size)
   out[len] = '\0';
 }
 
-static bool staged_list_add(staged_list_t *list,
-                            fileentry_t *entry,
-                            const fz_buffer *data)
+static bool staged_list_contains(const staged_list_t *list,
+                                 const fileentry_t *entry)
 {
   for (int i = 0; i < list->count; i++)
   {
     if (list->items[i].entry == entry)
       return true;
   }
+  return false;
+}
+
+static bool staged_list_add(fz_context *ctx,
+                            staged_list_t *list,
+                            fileentry_t *entry,
+                            fz_buffer *data)
+{
+  if (staged_list_contains(list, entry))
+    return true;
 
   if (list->count == list->capacity)
   {
@@ -308,81 +424,11 @@ static bool staged_list_add(staged_list_t *list,
 
   staged_ref_t *slot = &list->items[list->count];
   slot->entry = entry;
-  slot->data = data;
+  slot->data = data ? fz_keep_buffer(ctx, data) : NULL;
   slot->alias[0] = '\0';
 
   list->count++;
   return true;
-}
-
-static bool staged_list_uses_path(const staged_list_t *list,
-                                  const char *rel_path)
-{
-  for (int i = 0; i < list->count; i++)
-  {
-    const staged_ref_t *ref = &list->items[i];
-    if (ref->alias[0])
-    {
-      if (strcmp(ref->alias, rel_path) == 0)
-        return true;
-    }
-    else if (is_safe_relpath(ref->entry->path))
-    {
-      if (strcmp(strip_dot_slash(ref->entry->path), rel_path) == 0)
-        return true;
-    }
-  }
-  return false;
-}
-
-static bool plan_uses_path(const bibtex_plan_t *plan, const char *rel_path)
-{
-  char tex_stub[600];
-  snprintf(tex_stub, sizeof(tex_stub), "%s.tex", plan->jobname);
-  if (strcmp(plan->bbl_path, rel_path) == 0 || strcmp(tex_stub, rel_path) == 0)
-    return true;
-  if (staged_list_uses_path(&plan->aux_files, rel_path))
-    return true;
-  return staged_list_uses_path(&plan->deps, rel_path);
-}
-
-static void assign_unique_alias(bibtex_plan_t *plan,
-                                staged_ref_t *ref,
-                                const char *prefix,
-                                const char *ext)
-{
-  char candidate[64];
-  int seq = 0;
-  for (;;)
-  {
-    snprintf(candidate, sizeof(candidate), "%s_%d%s", prefix, seq++, ext);
-    if (!plan_uses_path(plan, candidate))
-      break;
-  }
-  snprintf(ref->alias, sizeof(ref->alias), "%s", candidate);
-  plan->has_aliases = true;
-}
-
-static void assign_plan_aliases(bibtex_plan_t *plan)
-{
-  // Assign flat local aliases after the full plan is collected so generated
-  // names never collide with ordinary project filenames in the staging dir.
-  for (int i = 0; i < plan->aux_files.count; i++)
-  {
-    staged_ref_t *ref = &plan->aux_files.items[i];
-    if (!is_safe_relpath(ref->entry->path))
-      assign_unique_alias(plan, ref, "_txp_aux", ".aux");
-  }
-
-  for (int i = 0; i < plan->deps.count; i++)
-  {
-    staged_ref_t *ref = &plan->deps.items[i];
-    if (!is_safe_relpath(ref->entry->path))
-    {
-      const char *ext = has_suffix(ref->entry->path, ".bst") ? ".bst" : ".bib";
-      assign_unique_alias(plan, ref, "_txp_dep", ext);
-    }
-  }
 }
 
 static const char *staged_list_alias(const staged_list_t *list, const char *path)
@@ -391,7 +437,7 @@ static const char *staged_list_alias(const staged_list_t *list, const char *path
   for (int i = 0; i < list->count; i++)
   {
     if (list->items[i].alias[0] &&
-        strcmp(list->items[i].entry->path, normalized) == 0)
+        strcmp(strip_dot_slash(list->items[i].entry->path), normalized) == 0)
     {
       return list->items[i].alias;
     }
@@ -399,17 +445,27 @@ static const char *staged_list_alias(const staged_list_t *list, const char *path
   return NULL;
 }
 
-static void free_plan(bibtex_plan_t *plan)
+static void free_plan(fz_context *ctx, bibtex_plan_t *plan)
 {
+  for (int i = 0; i < plan->aux_files.count; i++)
+  {
+    if (plan->aux_files.items[i].data)
+      fz_drop_buffer(ctx, plan->aux_files.items[i].data);
+  }
+  for (int i = 0; i < plan->deps.count; i++)
+  {
+    if (plan->deps.items[i].data)
+      fz_drop_buffer(ctx, plan->deps.items[i].data);
+  }
   free(plan->aux_files.items);
   free(plan->deps.items);
   plan->aux_files.items = NULL;
   plan->deps.items = NULL;
 }
 
-static const fz_buffer *resolve_aux_data(fz_context *ctx,
-                                         const bibtex_env_t *env,
-                                         fileentry_t *entry)
+static fz_buffer *resolve_aux_data(fz_context *ctx,
+                                   const bibtex_env_t *env,
+                                   fileentry_t *entry)
 {
   if (entry->saved.level == FILE_WRITE && entry->saved.data)
     return entry->saved.data;
@@ -432,7 +488,7 @@ static fileentry_t *lookup_sub_aux(fz_context *ctx,
     return NULL;
 
   struct stat st;
-  char path_buf[1024];
+  char path_buf[PATH_MAX];
   if (!lookup_disk_path(env->inclusion_path, path, path_buf, &st))
     return NULL;
   return filesystem_lookup_or_create(ctx, env->fs, path);
@@ -449,7 +505,7 @@ static bool append_dep_name(fz_context *ctx,
     return true;
 
   fileentry_t *entry = filesystem_lookup_or_create(ctx, fs, full_path);
-  return staged_list_add(&plan->deps, entry, NULL);
+  return staged_list_add(ctx, &plan->deps, entry, NULL);
 }
 
 static bool scan_aux_file(fz_context *ctx,
@@ -481,9 +537,12 @@ static bool scan_aux_file(fz_context *ctx,
       if (copy_slice(arg, arg_len, sub_path, sizeof(sub_path)))
       {
         fileentry_t *sub = lookup_sub_aux(ctx, env, sub_path);
-        const fz_buffer *sub_data = sub ? resolve_aux_data(ctx, env, sub) : NULL;
-        if (sub_data && !staged_list_add(&plan->aux_files, sub, sub_data))
-          return false;
+        if (sub && !staged_list_contains(&plan->aux_files, sub))
+        {
+          fz_buffer *sub_data = resolve_aux_data(ctx, env, sub);
+          if (sub_data && !staged_list_add(ctx, &plan->aux_files, sub, sub_data))
+            return false;
+        }
       }
     }
     else if (line_starts_with(line, line_len, "\\citation{"))
@@ -546,7 +605,7 @@ static bool collect_plan(fz_context *ctx,
   if (!root || root->saved.level != FILE_WRITE || !root->saved.data)
     return false;
 
-  if (!staged_list_add(&plan->aux_files, root, root->saved.data))
+  if (!staged_list_add(ctx, &plan->aux_files, root, root->saved.data))
     return false;
 
   for (int i = 0; i < plan->aux_files.count; i++)
@@ -555,12 +614,10 @@ static bool collect_plan(fz_context *ctx,
     const fz_buffer *data = plan->aux_files.items[i].data;
     if (!scan_aux_file(ctx, env, plan, entry, data))
     {
-      free_plan(plan);
+      free_plan(ctx, plan);
       return false;
     }
   }
-
-  assign_plan_aliases(plan);
   return true;
 }
 
@@ -594,12 +651,16 @@ static uint64_t hash_plan(fz_context *ctx,
 
   for (int i = 0; i < plan->deps.count; i++)
   {
-    fileentry_t *dep = plan->deps.items[i].entry;
+    staged_ref_t *ref = &plan->deps.items[i];
+    fileentry_t *dep = ref->entry;
     bibtex_refresh_dep(ctx, env, dep);
 
     fz_buffer *data = dep->edit_data ? dep->edit_data : dep->fs_data;
-    uint8_t is_present = data ? 1 : 0;
+    if (ref->data)
+      fz_drop_buffer(ctx, ref->data);
+    ref->data = data ? fz_keep_buffer(ctx, data) : NULL;
 
+    uint8_t is_present = data ? 1 : 0;
     uint64_t dep_hash = fnv1a_update(FNV1A_OFFSET_BASIS,
                                      (const uint8_t *)dep->path,
                                      strlen(dep->path));
@@ -803,8 +864,52 @@ static fz_buffer *rewrite_aux_aliases(fz_context *ctx,
   return out;
 }
 
+static bool plan_needs_aliases(const bibtex_plan_t *plan)
+{
+  for (int i = 0; i < plan->aux_files.count; i++)
+  {
+    if (!is_safe_relpath(plan->aux_files.items[i].entry->path))
+      return true;
+  }
+  for (int i = 0; i < plan->deps.count; i++)
+  {
+    if (!is_safe_relpath(plan->deps.items[i].entry->path))
+      return true;
+  }
+  return false;
+}
+
+static bool reserve_alias_dir(bibtex_plan_t *plan, const char *tmpdir)
+{
+  char dir_path[PATH_MAX];
+  int written = snprintf(dir_path, sizeof(dir_path), "%s/_txp_XXXXXX", tmpdir);
+  if (written <= 0 || (size_t)written >= sizeof(dir_path))
+    return false;
+  if (!mkdtemp(dir_path))
+    return false;
+
+  const char *alias_dir = dir_path + strlen(tmpdir) + 1;
+  for (int i = 0; i < plan->aux_files.count; i++)
+  {
+    staged_ref_t *ref = &plan->aux_files.items[i];
+    if (!is_safe_relpath(ref->entry->path))
+      snprintf(ref->alias, sizeof(ref->alias), "%s/a%d.aux", alias_dir, i);
+  }
+  for (int i = 0; i < plan->deps.count; i++)
+  {
+    staged_ref_t *ref = &plan->deps.items[i];
+    if (!is_safe_relpath(ref->entry->path))
+    {
+      const char *ext = has_suffix(ref->entry->path, ".bst") ? ".bst" : ".bib";
+      snprintf(ref->alias, sizeof(ref->alias), "%s/d%d%s", alias_dir, i, ext);
+    }
+  }
+  plan->has_aliases = true;
+  return true;
+}
+
 static bool stage_plan(fz_context *ctx,
-                       const bibtex_plan_t *plan,
+                       bibtex_plan_t *plan,
                        bool use_texlive,
                        char tmpdir[PATH_MAX])
 {
@@ -817,6 +922,67 @@ static bool stage_plan(fz_context *ctx,
     return false;
   if (!mkdtemp(tmpdir))
     return false;
+
+  // Stage ordinary paths first so the OS resolves any case or directory
+  // conflicts when mkdtemp reserves a private alias directory below.
+  for (int i = 0; i < plan->deps.count; i++)
+  {
+    const staged_ref_t *ref = &plan->deps.items[i];
+    if (!ref->data || !is_safe_relpath(ref->entry->path))
+      continue;
+    const char *rel = strip_dot_slash(ref->entry->path);
+    if (!write_staged_file(tmpdir, rel, ref->data->data, ref->data->len))
+    {
+      remove_tree(tmpdir);
+      return false;
+    }
+  }
+
+  for (int i = 0; i < plan->aux_files.count; i++)
+  {
+    const staged_ref_t *ref = &plan->aux_files.items[i];
+    if (!is_safe_relpath(ref->entry->path))
+      continue;
+    const char *rel = strip_dot_slash(ref->entry->path);
+    if (!write_staged_file(tmpdir, rel, (const uint8_t *)"", 0))
+    {
+      remove_tree(tmpdir);
+      return false;
+    }
+  }
+
+  if (!use_texlive)
+  {
+    // Tectonic requires a primary .tex path even when --pass bibtex_first -r 0
+    // executes only the BibTeX pass.
+    char tex_stub[600];
+    snprintf(tex_stub, sizeof(tex_stub), "%s.tex", plan->jobname);
+    if (!write_staged_file(tmpdir, tex_stub, (const uint8_t *)"", 0))
+    {
+      remove_tree(tmpdir);
+      return false;
+    }
+  }
+
+  if (plan_needs_aliases(plan))
+  {
+    if (!reserve_alias_dir(plan, tmpdir))
+    {
+      remove_tree(tmpdir);
+      return false;
+    }
+    for (int i = 0; i < plan->deps.count; i++)
+    {
+      const staged_ref_t *ref = &plan->deps.items[i];
+      if (!ref->data || !ref->alias[0])
+        continue;
+      if (!write_staged_file(tmpdir, ref->alias, ref->data->data, ref->data->len))
+      {
+        remove_tree(tmpdir);
+        return false;
+      }
+    }
+  }
 
   for (int i = 0; i < plan->aux_files.count; i++)
   {
@@ -835,34 +1001,6 @@ static bool stage_plan(fz_context *ctx,
       ok = write_staged_file(tmpdir, rel, ref->data->data, ref->data->len);
     }
     if (!ok)
-    {
-      remove_tree(tmpdir);
-      return false;
-    }
-  }
-
-  for (int i = 0; i < plan->deps.count; i++)
-  {
-    const staged_ref_t *ref = &plan->deps.items[i];
-    fz_buffer *data = ref->entry->edit_data ? ref->entry->edit_data : ref->entry->fs_data;
-    if (!data)
-      continue;
-
-    const char *rel = ref->alias[0] ? ref->alias : strip_dot_slash(ref->entry->path);
-    if (!write_staged_file(tmpdir, rel, data->data, data->len))
-    {
-      remove_tree(tmpdir);
-      return false;
-    }
-  }
-
-  if (!use_texlive)
-  {
-    // Tectonic requires a primary .tex path even when --pass bibtex_first -r 0
-    // executes only the BibTeX pass.
-    char tex_stub[600];
-    snprintf(tex_stub, sizeof(tex_stub), "%s.tex", plan->jobname);
-    if (!write_staged_file(tmpdir, tex_stub, (const uint8_t *)"", 0))
     {
       remove_tree(tmpdir);
       return false;
@@ -920,8 +1058,21 @@ static void append_kpathsea_segment(char *dst,
 static void set_kpathsea_env(const char *var,
                              const char *tmpdir,
                              const char *cwd,
-                             const char *inclusion_path)
+                             const char *inclusion_path,
+                             bool stream_mode)
 {
+  if (stream_mode)
+  {
+    // In -stream mode, restrict user files to staged VFS inputs while keeping
+    // the trailing ':' so distribution styles (e.g. plain.bst) remain usable.
+    char value[PATH_MAX + 4];
+    size_t pos = 0;
+    value[0] = '\0';
+    append_kpathsea_segment(value, sizeof(value), &pos, cwd, tmpdir, strlen(tmpdir));
+    setenv(var, value, 1);
+    return;
+  }
+
   const char *existing = getenv(var);
   size_t cwd_len = strlen(cwd);
   size_t capacity = strlen(tmpdir) + cwd_len + 16;
@@ -998,8 +1149,8 @@ static enum bibtex_exec_status execute_bibtex(const bibtex_env_t *env,
 
     if (env->use_texlive)
     {
-      set_kpathsea_env("BIBINPUTS", tmpdir, cwd, env->inclusion_path);
-      set_kpathsea_env("BSTINPUTS", tmpdir, cwd, env->inclusion_path);
+      set_kpathsea_env("BIBINPUTS", tmpdir, cwd, env->inclusion_path, env->stream_mode);
+      set_kpathsea_env("BSTINPUTS", tmpdir, cwd, env->inclusion_path, env->stream_mode);
       char *args[] = { "bibtex", (char *)plan->jobname, NULL };
       execvp(args[0], args);
     }
@@ -1186,7 +1337,7 @@ bool bibtex_refresh_dep(fz_context *ctx,
     return false;
 
   struct stat st;
-  char path_buf[1024];
+  char path_buf[PATH_MAX];
   const char *fs_path = lookup_disk_path(env->inclusion_path, entry->path, path_buf, &st);
   if (!fs_path)
   {
@@ -1240,21 +1391,21 @@ enum bibtex_outcome bibtex_run(fz_context *ctx,
   {
     enum bibtex_outcome outcome =
       clear_stale_bbl(ctx, state, env->fs, plan.bbl_path);
-    free_plan(&plan);
+    free_plan(ctx, &plan);
     return outcome;
   }
 
   uint64_t input_hash = hash_plan(ctx, env, &plan);
   if (state->has_run && input_hash == state->input_hash)
   {
-    free_plan(&plan);
+    free_plan(ctx, &plan);
     return BIBTEX_UNCHANGED;
   }
 
   char tmpdir[PATH_MAX];
   if (!stage_plan(ctx, &plan, env->use_texlive, tmpdir))
   {
-    free_plan(&plan);
+    free_plan(ctx, &plan);
     return BIBTEX_UNCHANGED;
   }
 
@@ -1264,6 +1415,6 @@ enum bibtex_outcome bibtex_run(fz_context *ctx,
                  input_hash, env->use_texlive);
 
   remove_tree(tmpdir);
-  free_plan(&plan);
+  free_plan(ctx, &plan);
   return outcome;
 }
