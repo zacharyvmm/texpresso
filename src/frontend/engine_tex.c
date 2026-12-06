@@ -1560,7 +1560,8 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
       sync_viewer_after_pop(ctx, self);
     }
     self->aux_dirty = false;
-    self->bibtex.converged = true;
+    if (bib_outcome != BIBTEX_NO_AUX)
+      self->bibtex.converged = true;
     return;
   }
 
@@ -1604,7 +1605,7 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
       self->bibtex.converged = true;
     }
   }
-  else if (self->bibtex.has_run)
+  else if (bib_outcome != BIBTEX_NO_AUX && self->bibtex.has_run)
     self->bibtex.converged = true;
 }
 
@@ -1683,6 +1684,21 @@ static fileentry_t *engine_find_file(txp_engine *_self, fz_context *ctx, const c
   return filesystem_lookup_or_create(ctx, self->fs, path);
 }
 
+static char *dup_inclusion_path(fz_context *ctx, const char *inclusion_path)
+{
+  if (!inclusion_path || !inclusion_path[0])
+    return fz_calloc(ctx, 1, 1);
+
+  size_t total = 0;
+  while (inclusion_path[total])
+    total += strlen(inclusion_path + total) + 1;
+  total++;
+
+  char *copy = fz_malloc(ctx, total);
+  memcpy(copy, inclusion_path, total);
+  return copy;
+}
+
 txp_engine *txp_create_tex_engine(fz_context *ctx,
                                   const char *engine_path,
                                   bool use_texlive,
@@ -1696,7 +1712,7 @@ txp_engine *txp_create_tex_engine(fz_context *ctx,
 
   self->name = fz_strdup(ctx, tex_name);
   self->engine_path = fz_strdup(ctx, engine_path);
-  self->inclusion_path = fz_strdup(ctx, inclusion_path ? inclusion_path : "");
+  self->inclusion_path = dup_inclusion_path(ctx, inclusion_path);
   state_init(&self->st);
   self->fs = filesystem_new(ctx);
   self->log = log_new(ctx);

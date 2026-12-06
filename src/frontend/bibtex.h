@@ -36,6 +36,7 @@ enum
 
 enum bibtex_outcome
 {
+  BIBTEX_NO_AUX,
   BIBTEX_UNCHANGED,
   BIBTEX_UPDATED
 };

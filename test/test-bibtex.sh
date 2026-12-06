@@ -59,22 +59,25 @@ exec 3>&-
 wait "$PID"; PID=""
 check_resolved "stream" "$WORK_DIR/2.out" "$WORK_DIR/2.err"
 
-# 3. Parent-relative \bibliography{../shared/refs} and duplicate \bibliography{../shared/refs,../shared/refs}.
+# 3. Parent-relative, duplicate, and alias-colliding database names.
 mkdir -p "$WORK_DIR/shared" "$WORK_DIR/doc"
 cp "$SCRIPT_DIR/refs.bib" "$WORK_DIR/shared/refs.bib"
+cat > "$WORK_DIR/doc/_txp_dep_0.bib" <<'EOF'
+@misc{localzero, author={Z}, title={Local Zero}, year={2021}}
+EOF
 cat > "$WORK_DIR/doc/rel.tex" <<'EOF'
 \documentclass[12pt]{article}
 \begin{document}
-Cite~\cite{knuth1984}.
+Cite~\cite{knuth1984} and~\cite{localzero}.
 \bibliographystyle{plain}
-\bibliography{../shared/refs,../shared/refs}
+\bibliography{../shared/refs,_txp_dep_0,../shared/refs}
 \end{document}
 EOF
 SDL_VIDEODRIVER=dummy "$TEXPRESSO" "${EXTRA_FLAGS[@]}" -test-initialize "$WORK_DIR/doc/rel.tex" \
   >"$WORK_DIR/3.out" 2>"$WORK_DIR/3.err"
-check_resolved "parent-rel-and-dup" "$WORK_DIR/3.out" "$WORK_DIR/3.err" "rel.bbl"
+check_resolved "parent-rel-dup-collision" "$WORK_DIR/3.out" "$WORK_DIR/3.err" "rel.bbl"
 
-# 4. Removing last \cite clears stale generated .bbl; direct \input{refs.bib} still rescans/rolls back.
+# 4. Removing last \cite clears stale .bbl; immediate re-add regenerates it.
 mkdir -p "$WORK_DIR/live"
 cp "$SCRIPT_DIR/refs.bib" "$WORK_DIR/live/refs.bib"
 cat > "$WORK_DIR/live/clear.tex" <<'EOF'
@@ -100,9 +103,15 @@ for _ in $(seq 1 40); do
   grep -q '\[bibtex\] cleared stale clear\.bbl' "$WORK_DIR/4.err" 2>/dev/null && break
   sleep 0.1
 done
+printf '(open "%s/live/clear.tex" "\\\\documentclass[12pt]{article}\\n\\\\begin{document}\\nCite~\\\\cite{knuth1984}.\\n\\\\bibliographystyle{plain}\\n\\\\bibliography{refs}\\n\\\\end{document}\\n")\n' "$WORK_DIR" >&3
+for _ in $(seq 1 60); do
+  [ "$(grep -c '\[bibtex\] generated clear\.bbl' "$WORK_DIR/4.err" 2>/dev/null || echo 0)" -ge 2 ] && break
+  sleep 0.1
+done
 exec 3>&-
 kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; PID=""
 grep -q '\[bibtex\] cleared stale clear\.bbl' "$WORK_DIR/4.err" || { echo "FAIL (clear-stale-bbl): stale bbl not cleared"; cat "$WORK_DIR/4.err"; exit 1; }
+[ "$(grep -c '\[bibtex\] generated clear\.bbl' "$WORK_DIR/4.err" || echo 0)" -ge 2 ] || { echo "FAIL (readd-cite): bbl not regenerated after re-adding cite"; cat "$WORK_DIR/4.err"; exit 1; }
 
 # 5. Direct \input{refs.bib} disk edit + (rescan) still triggers normal TeX rollback.
 mkdir -p "$WORK_DIR/rawin"
@@ -148,4 +157,24 @@ SDL_VIDEODRIVER=dummy "$TEXPRESSO" "${EXTRA_FLAGS[@]}" -test-initialize "$WORK_D
   >"$WORK_DIR/6.out" 2>"$WORK_DIR/6.err"
 grep -q '\[bibtex\] reached rerun limit' "$WORK_DIR/6.err" || { echo "FAIL (rerun-cap): alternating bbl did not stop at limit"; cat "$WORK_DIR/6.err"; exit 1; }
 
-echo "PASS: bibtex test (all 6 scenarios)"
+# 7. \includeonly picks up citations from an excluded chapter's existing .aux.
+mkdir -p "$WORK_DIR/inconly"
+cp "$SCRIPT_DIR/refs.bib" "$WORK_DIR/inconly/refs.bib"
+printf 'Chapter 1 cites \\cite{knuth1984}.\n' > "$WORK_DIR/inconly/ch1.tex"
+printf '\\relax \n\\citation{knuth1984}\n' > "$WORK_DIR/inconly/ch1.aux"
+printf 'Chapter 2.\n' > "$WORK_DIR/inconly/ch2.tex"
+cat > "$WORK_DIR/inconly/inc.tex" <<'EOF'
+\documentclass[12pt]{article}
+\includeonly{ch2}
+\begin{document}
+\bibliographystyle{plain}
+\include{ch1}
+\bibliography{refs}
+\include{ch2}
+\end{document}
+EOF
+SDL_VIDEODRIVER=dummy "$TEXPRESSO" "${EXTRA_FLAGS[@]}" -test-initialize "$WORK_DIR/inconly/inc.tex" \
+  >"$WORK_DIR/7.out" 2>"$WORK_DIR/7.err"
+check_resolved "includeonly" "$WORK_DIR/7.out" "$WORK_DIR/7.err" "inc.bbl"
+
+echo "PASS: bibtex test (all 7 scenarios)"

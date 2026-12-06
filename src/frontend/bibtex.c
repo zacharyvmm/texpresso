@@ -47,6 +47,7 @@ enum bibtex_exec_status
 typedef struct
 {
   fileentry_t *entry;
+  const fz_buffer *data;
   char alias[64];
 } staged_ref_t;
 
@@ -123,8 +124,8 @@ static bool line_starts_with(const uint8_t *line, size_t len, const char *prefix
 static bool extract_brace_arg(const uint8_t *line,
                               size_t len,
                               const char *prefix,
-                              char *out,
-                              size_t out_size)
+                              const uint8_t **arg_out,
+                              size_t *arg_len_out)
 {
   size_t prefix_len = strlen(prefix);
   if (len <= prefix_len || memcmp(line, prefix, prefix_len) != 0)
@@ -136,26 +137,64 @@ static bool extract_brace_arg(const uint8_t *line,
   if (end >= len)
     return false;
 
-  size_t arg_len = end - prefix_len;
-  if (arg_len >= out_size)
-    arg_len = out_size - 1;
-  memcpy(out, line + prefix_len, arg_len);
-  out[arg_len] = '\0';
+  *arg_out = line + prefix_len;
+  *arg_len_out = end - prefix_len;
   return true;
 }
 
-static char *trim_whitespace(char *str)
+static void trim_slice(const uint8_t **data, size_t *len)
 {
-  while (*str == ' ' || *str == '\t')
-    str++;
+  const uint8_t *cursor = *data;
+  size_t remaining = *len;
 
-  size_t len = strlen(str);
-  while (len > 0 &&
-         (str[len - 1] == ' ' || str[len - 1] == '\t' || str[len - 1] == '\r'))
+  while (remaining > 0 && (*cursor == ' ' || *cursor == '\t'))
   {
-    str[--len] = '\0';
+    cursor++;
+    remaining--;
   }
-  return str;
+  while (remaining > 0 &&
+         (cursor[remaining - 1] == ' ' ||
+          cursor[remaining - 1] == '\t' ||
+          cursor[remaining - 1] == '\r'))
+  {
+    remaining--;
+  }
+
+  *data = cursor;
+  *len = remaining;
+}
+
+static bool copy_slice(const uint8_t *data,
+                       size_t len,
+                       char *out,
+                       size_t out_size)
+{
+  if (len == 0 || len >= out_size)
+    return false;
+  memcpy(out, data, len);
+  out[len] = '\0';
+  return true;
+}
+
+static bool next_csv_item(const uint8_t *data,
+                          size_t len,
+                          size_t *offset,
+                          const uint8_t **item,
+                          size_t *item_len)
+{
+  if (*offset >= len)
+    return false;
+
+  size_t start = *offset;
+  size_t end = start;
+  while (end < len && data[end] != ',')
+    end++;
+
+  *item = data + start;
+  *item_len = end - start;
+  *offset = (end < len) ? (end + 1) : end;
+  trim_slice(item, item_len);
+  return true;
 }
 
 static uint64_t fnv1a_update(uint64_t hash, const uint8_t *data, size_t len)
@@ -249,9 +288,7 @@ static void derive_jobname(const char *doc_name, char *out, size_t out_size)
 
 static bool staged_list_add(staged_list_t *list,
                             fileentry_t *entry,
-                            const char *alias_prefix,
-                            const char *ext,
-                            bool *has_aliases)
+                            const fz_buffer *data)
 {
   for (int i = 0; i < list->count; i++)
   {
@@ -271,21 +308,81 @@ static bool staged_list_add(staged_list_t *list,
 
   staged_ref_t *slot = &list->items[list->count];
   slot->entry = entry;
-  if (!is_safe_relpath(entry->path))
-  {
-    // Stage parent-relative or absolute paths under flat local aliases so
-    // files never escape the temporary staging directory.
-    snprintf(slot->alias, sizeof(slot->alias), "%s_%d%s",
-             alias_prefix, list->count, ext);
-    *has_aliases = true;
-  }
-  else
-  {
-    slot->alias[0] = '\0';
-  }
+  slot->data = data;
+  slot->alias[0] = '\0';
 
   list->count++;
   return true;
+}
+
+static bool staged_list_uses_path(const staged_list_t *list,
+                                  const char *rel_path)
+{
+  for (int i = 0; i < list->count; i++)
+  {
+    const staged_ref_t *ref = &list->items[i];
+    if (ref->alias[0])
+    {
+      if (strcmp(ref->alias, rel_path) == 0)
+        return true;
+    }
+    else if (is_safe_relpath(ref->entry->path))
+    {
+      if (strcmp(strip_dot_slash(ref->entry->path), rel_path) == 0)
+        return true;
+    }
+  }
+  return false;
+}
+
+static bool plan_uses_path(const bibtex_plan_t *plan, const char *rel_path)
+{
+  char tex_stub[600];
+  snprintf(tex_stub, sizeof(tex_stub), "%s.tex", plan->jobname);
+  if (strcmp(plan->bbl_path, rel_path) == 0 || strcmp(tex_stub, rel_path) == 0)
+    return true;
+  if (staged_list_uses_path(&plan->aux_files, rel_path))
+    return true;
+  return staged_list_uses_path(&plan->deps, rel_path);
+}
+
+static void assign_unique_alias(bibtex_plan_t *plan,
+                                staged_ref_t *ref,
+                                const char *prefix,
+                                const char *ext)
+{
+  char candidate[64];
+  int seq = 0;
+  for (;;)
+  {
+    snprintf(candidate, sizeof(candidate), "%s_%d%s", prefix, seq++, ext);
+    if (!plan_uses_path(plan, candidate))
+      break;
+  }
+  snprintf(ref->alias, sizeof(ref->alias), "%s", candidate);
+  plan->has_aliases = true;
+}
+
+static void assign_plan_aliases(bibtex_plan_t *plan)
+{
+  // Assign flat local aliases after the full plan is collected so generated
+  // names never collide with ordinary project filenames in the staging dir.
+  for (int i = 0; i < plan->aux_files.count; i++)
+  {
+    staged_ref_t *ref = &plan->aux_files.items[i];
+    if (!is_safe_relpath(ref->entry->path))
+      assign_unique_alias(plan, ref, "_txp_aux", ".aux");
+  }
+
+  for (int i = 0; i < plan->deps.count; i++)
+  {
+    staged_ref_t *ref = &plan->deps.items[i];
+    if (!is_safe_relpath(ref->entry->path))
+    {
+      const char *ext = has_suffix(ref->entry->path, ".bst") ? ".bst" : ".bib";
+      assign_unique_alias(plan, ref, "_txp_dep", ext);
+    }
+  }
 }
 
 static const char *staged_list_alias(const staged_list_t *list, const char *path)
@@ -310,27 +407,59 @@ static void free_plan(bibtex_plan_t *plan)
   plan->deps.items = NULL;
 }
 
+static const fz_buffer *resolve_aux_data(fz_context *ctx,
+                                         const bibtex_env_t *env,
+                                         fileentry_t *entry)
+{
+  if (entry->saved.level == FILE_WRITE && entry->saved.data)
+    return entry->saved.data;
+  if (entry->edit_data)
+    return entry->edit_data;
+  if (entry->saved.level == FILE_READ && entry->saved.data)
+    return entry->saved.data;
+  bibtex_refresh_dep(ctx, env, entry);
+  return entry->fs_data;
+}
+
+static fileentry_t *lookup_sub_aux(fz_context *ctx,
+                                   const bibtex_env_t *env,
+                                   const char *path)
+{
+  fileentry_t *entry = filesystem_lookup(env->fs, path);
+  if (entry)
+    return entry;
+  if (env->stream_mode)
+    return NULL;
+
+  struct stat st;
+  char path_buf[1024];
+  if (!lookup_disk_path(env->inclusion_path, path, path_buf, &st))
+    return NULL;
+  return filesystem_lookup_or_create(ctx, env->fs, path);
+}
+
 static bool append_dep_name(fz_context *ctx,
                             filesystem_t *fs,
                             bibtex_plan_t *plan,
                             const char *raw_name,
                             const char *ext)
 {
-  char full_path[1040];
+  char full_path[PATH_MAX];
   if (!format_with_ext(full_path, sizeof(full_path), raw_name, ext))
     return true;
 
   fileentry_t *entry = filesystem_lookup_or_create(ctx, fs, full_path);
-  return staged_list_add(&plan->deps, entry, "_txp_dep", ext, &plan->has_aliases);
+  return staged_list_add(&plan->deps, entry, NULL);
 }
 
 static bool scan_aux_file(fz_context *ctx,
-                          filesystem_t *fs,
+                          const bibtex_env_t *env,
                           bibtex_plan_t *plan,
-                          const fileentry_t *aux)
+                          const fileentry_t *aux,
+                          const fz_buffer *aux_data)
 {
-  const uint8_t *data = aux->saved.data->data;
-  size_t len = aux->saved.data->len;
+  const uint8_t *data = aux_data->data;
+  size_t len = aux_data->len;
   uint64_t aux_hash = fnv1a_update(FNV1A_OFFSET_BASIS,
                                    (const uint8_t *)aux->path,
                                    strlen(aux->path));
@@ -340,17 +469,20 @@ static bool scan_aux_file(fz_context *ctx,
   size_t line_len;
   while (next_line(data, len, &offset, &line, &line_len))
   {
-    char arg[1024];
+    const uint8_t *arg;
+    size_t arg_len;
     bool is_bib_line = false;
 
-    if (extract_brace_arg(line, line_len, "\\@input{", arg, sizeof(arg)))
+    if (extract_brace_arg(line, line_len, "\\@input{", &arg, &arg_len))
     {
       is_bib_line = true;
-      fileentry_t *sub = filesystem_lookup(fs, arg);
-      if (sub && sub->saved.level == FILE_WRITE && sub->saved.data)
+      trim_slice(&arg, &arg_len);
+      char sub_path[PATH_MAX];
+      if (copy_slice(arg, arg_len, sub_path, sizeof(sub_path)))
       {
-        if (!staged_list_add(&plan->aux_files, sub, "_txp_aux", ".aux",
-                             &plan->has_aliases))
+        fileentry_t *sub = lookup_sub_aux(ctx, env, sub_path);
+        const fz_buffer *sub_data = sub ? resolve_aux_data(ctx, env, sub) : NULL;
+        if (sub_data && !staged_list_add(&plan->aux_files, sub, sub_data))
           return false;
       }
     }
@@ -359,30 +491,33 @@ static bool scan_aux_file(fz_context *ctx,
       plan->has_citations = true;
       is_bib_line = true;
     }
-    else if (extract_brace_arg(line, line_len, "\\bibstyle{", arg, sizeof(arg)))
+    else if (extract_brace_arg(line, line_len, "\\bibstyle{", &arg, &arg_len))
     {
       plan->has_bibstyle = true;
       is_bib_line = true;
-      char *style = trim_whitespace(arg);
-      if (*style && !append_dep_name(ctx, fs, plan, style, ".bst"))
+      trim_slice(&arg, &arg_len);
+      char style[PATH_MAX];
+      if (copy_slice(arg, arg_len, style, sizeof(style)) &&
+          !append_dep_name(ctx, env->fs, plan, style, ".bst"))
+      {
         return false;
+      }
     }
-    else if (extract_brace_arg(line, line_len, "\\bibdata{", arg, sizeof(arg)))
+    else if (extract_brace_arg(line, line_len, "\\bibdata{", &arg, &arg_len))
     {
       plan->has_bibdata = true;
       is_bib_line = true;
-      char *cursor = arg;
-      while (*cursor)
+      size_t item_offset = 0;
+      const uint8_t *item;
+      size_t item_len;
+      while (next_csv_item(arg, arg_len, &item_offset, &item, &item_len))
       {
-        char *comma = strchr(cursor, ',');
-        if (comma)
-          *comma = '\0';
-        char *db = trim_whitespace(cursor);
-        if (*db && !append_dep_name(ctx, fs, plan, db, ".bib"))
+        char db[PATH_MAX];
+        if (copy_slice(item, item_len, db, sizeof(db)) &&
+            !append_dep_name(ctx, env->fs, plan, db, ".bib"))
+        {
           return false;
-        if (!comma)
-          break;
-        cursor = comma + 1;
+        }
       }
     }
 
@@ -411,18 +546,21 @@ static bool collect_plan(fz_context *ctx,
   if (!root || root->saved.level != FILE_WRITE || !root->saved.data)
     return false;
 
-  if (!staged_list_add(&plan->aux_files, root, "_txp_aux", ".aux",
-                       &plan->has_aliases))
+  if (!staged_list_add(&plan->aux_files, root, root->saved.data))
     return false;
 
   for (int i = 0; i < plan->aux_files.count; i++)
   {
-    if (!scan_aux_file(ctx, env->fs, plan, plan->aux_files.items[i].entry))
+    const fileentry_t *entry = plan->aux_files.items[i].entry;
+    const fz_buffer *data = plan->aux_files.items[i].data;
+    if (!scan_aux_file(ctx, env, plan, entry, data))
     {
       free_plan(plan);
       return false;
     }
   }
+
+  assign_plan_aliases(plan);
   return true;
 }
 
@@ -555,39 +693,38 @@ static void append_alias_stem(fz_context *ctx,
 
 static void append_rewritten_bibdata(fz_context *ctx,
                                      fz_buffer *out,
-                                     char *arg,
+                                     const uint8_t *arg,
+                                     size_t arg_len,
                                      const staged_list_t *deps)
 {
   fz_append_string(ctx, out, "\\bibdata{");
   bool first = true;
-  char *cursor = arg;
+  size_t item_offset = 0;
+  const uint8_t *item;
+  size_t item_len;
 
-  while (*cursor)
+  while (next_csv_item(arg, arg_len, &item_offset, &item, &item_len))
   {
-    char *comma = strchr(cursor, ',');
-    if (comma)
-      *comma = '\0';
+    if (item_len == 0)
+      continue;
 
-    char *db = trim_whitespace(cursor);
-    if (*db)
+    if (!first)
+      fz_append_byte(ctx, out, ',');
+    first = false;
+
+    char db[PATH_MAX];
+    char full[PATH_MAX];
+    const char *alias = NULL;
+    if (copy_slice(item, item_len, db, sizeof(db)) &&
+        format_with_ext(full, sizeof(full), db, ".bib"))
     {
-      if (!first)
-        fz_append_byte(ctx, out, ',');
-      first = false;
-
-      char full[1040];
-      const char *alias = NULL;
-      if (format_with_ext(full, sizeof(full), db, ".bib"))
-        alias = staged_list_alias(deps, full);
-      if (alias)
-        append_alias_stem(ctx, out, alias, ".bib");
-      else
-        fz_append_string(ctx, out, db);
+      alias = staged_list_alias(deps, full);
     }
 
-    if (!comma)
-      break;
-    cursor = comma + 1;
+    if (alias)
+      append_alias_stem(ctx, out, alias, ".bib");
+    else
+      fz_append_data(ctx, out, item, item_len);
   }
   fz_append_byte(ctx, out, '}');
 }
@@ -598,24 +735,34 @@ static bool append_rewritten_line(fz_context *ctx,
                                   size_t line_len,
                                   const bibtex_plan_t *plan)
 {
-  char arg[1024];
+  const uint8_t *arg;
+  size_t arg_len;
 
-  if (extract_brace_arg(line, line_len, "\\@input{", arg, sizeof(arg)))
+  if (extract_brace_arg(line, line_len, "\\@input{", &arg, &arg_len))
   {
-    const char *alias = staged_list_alias(&plan->aux_files, arg);
-    if (alias)
+    trim_slice(&arg, &arg_len);
+    char sub_path[PATH_MAX];
+    if (copy_slice(arg, arg_len, sub_path, sizeof(sub_path)))
     {
-      fz_append_printf(ctx, out, "\\@input{%s}", alias);
-      return true;
+      const char *alias = staged_list_alias(&plan->aux_files, sub_path);
+      if (alias)
+      {
+        fz_append_printf(ctx, out, "\\@input{%s}", alias);
+        return true;
+      }
     }
   }
-  else if (extract_brace_arg(line, line_len, "\\bibstyle{", arg, sizeof(arg)))
+  else if (extract_brace_arg(line, line_len, "\\bibstyle{", &arg, &arg_len))
   {
-    char *style = trim_whitespace(arg);
-    char full[1040];
+    trim_slice(&arg, &arg_len);
+    char style[PATH_MAX];
+    char full[PATH_MAX];
     const char *alias = NULL;
-    if (format_with_ext(full, sizeof(full), style, ".bst"))
+    if (copy_slice(arg, arg_len, style, sizeof(style)) &&
+        format_with_ext(full, sizeof(full), style, ".bst"))
+    {
       alias = staged_list_alias(&plan->deps, full);
+    }
     if (alias)
     {
       fz_append_string(ctx, out, "\\bibstyle{");
@@ -624,9 +771,9 @@ static bool append_rewritten_line(fz_context *ctx,
       return true;
     }
   }
-  else if (extract_brace_arg(line, line_len, "\\bibdata{", arg, sizeof(arg)))
+  else if (extract_brace_arg(line, line_len, "\\bibdata{", &arg, &arg_len))
   {
-    append_rewritten_bibdata(ctx, out, arg, &plan->deps);
+    append_rewritten_bibdata(ctx, out, arg, arg_len, &plan->deps);
     return true;
   }
 
@@ -674,20 +821,18 @@ static bool stage_plan(fz_context *ctx,
   for (int i = 0; i < plan->aux_files.count; i++)
   {
     const staged_ref_t *ref = &plan->aux_files.items[i];
-    const char *rel = ref->alias[0] ? ref->alias : ref->entry->path;
+    const char *rel = ref->alias[0] ? ref->alias : strip_dot_slash(ref->entry->path);
     bool ok;
 
     if (plan->has_aliases)
     {
-      fz_buffer *rewritten = rewrite_aux_aliases(ctx, ref->entry->saved.data, plan);
+      fz_buffer *rewritten = rewrite_aux_aliases(ctx, ref->data, plan);
       ok = write_staged_file(tmpdir, rel, rewritten->data, rewritten->len);
       fz_drop_buffer(ctx, rewritten);
     }
     else
     {
-      ok = write_staged_file(tmpdir, rel,
-                             ref->entry->saved.data->data,
-                             ref->entry->saved.data->len);
+      ok = write_staged_file(tmpdir, rel, ref->data->data, ref->data->len);
     }
     if (!ok)
     {
@@ -703,7 +848,7 @@ static bool stage_plan(fz_context *ctx,
     if (!data)
       continue;
 
-    const char *rel = ref->alias[0] ? ref->alias : ref->entry->path;
+    const char *rel = ref->alias[0] ? ref->alias : strip_dot_slash(ref->entry->path);
     if (!write_staged_file(tmpdir, rel, data->data, data->len))
     {
       remove_tree(tmpdir);
@@ -727,32 +872,103 @@ static bool stage_plan(fz_context *ctx,
   return true;
 }
 
+static void append_kpathsea_segment(char *dst,
+                                    size_t cap,
+                                    size_t *pos,
+                                    const char *cwd,
+                                    const char *seg,
+                                    size_t seg_len)
+{
+  size_t bangs = 0;
+  while (bangs < seg_len && seg[bangs] == '!')
+    bangs++;
+
+  const char *path = seg + bangs;
+  size_t path_len = seg_len - bangs;
+
+  if (bangs > 0 && *pos < cap)
+  {
+    int written = snprintf(dst + *pos, cap - *pos, "%.*s", (int)bangs, seg);
+    if (written > 0)
+      *pos += (size_t)written < cap - *pos ? (size_t)written : cap - *pos - 1;
+  }
+
+  if (path_len > 0 && *pos < cap)
+  {
+    bool is_relative = cwd[0] &&
+                       path[0] != '/' &&
+                       path[0] != '~' &&
+                       path[0] != '$';
+    int written;
+    if (is_relative)
+      written = snprintf(dst + *pos, cap - *pos, "%s/%.*s",
+                         cwd, (int)path_len, path);
+    else
+      written = snprintf(dst + *pos, cap - *pos, "%.*s",
+                         (int)path_len, path);
+    if (written > 0)
+      *pos += (size_t)written < cap - *pos ? (size_t)written : cap - *pos - 1;
+  }
+
+  if (*pos + 1 < cap)
+  {
+    dst[(*pos)++] = ':';
+    dst[*pos] = '\0';
+  }
+}
+
 static void set_kpathsea_env(const char *var,
                              const char *tmpdir,
                              const char *cwd,
                              const char *inclusion_path)
 {
   const char *existing = getenv(var);
-  size_t capacity = strlen(tmpdir) + strlen(cwd) + 16;
-  if (existing)
-    capacity += strlen(existing);
+  size_t cwd_len = strlen(cwd);
+  size_t capacity = strlen(tmpdir) + cwd_len + 16;
+
   for (const char *inc = inclusion_path; inc && *inc; inc += strlen(inc) + 1)
-    capacity += strlen(inc) + 1;
+    capacity += cwd_len + 1 + strlen(inc) + 1;
+
+  if (existing)
+  {
+    size_t seg_count = 1;
+    for (const char *cursor = existing; *cursor; cursor++)
+    {
+      if (*cursor == ':')
+        seg_count++;
+    }
+    capacity += strlen(existing) + seg_count * (cwd_len + 2) + 2;
+  }
 
   char *value = malloc(capacity);
   if (!value)
     return;
 
-  size_t pos = snprintf(value, capacity, "%s:%s:", tmpdir, cwd);
-  for (const char *inc = inclusion_path; inc && *inc; inc += strlen(inc) + 1)
-    pos += snprintf(value + pos, capacity - pos, "%s:", inc);
+  size_t pos = 0;
+  value[0] = '\0';
+  append_kpathsea_segment(value, capacity, &pos, cwd, tmpdir, strlen(tmpdir));
+  if (cwd_len > 0)
+    append_kpathsea_segment(value, capacity, &pos, cwd, cwd, cwd_len);
 
-  // Preserve caller search paths while keeping a trailing ':' for Kpathsea defaults.
+  for (const char *inc = inclusion_path; inc && *inc; inc += strlen(inc) + 1)
+    append_kpathsea_segment(value, capacity, &pos, cwd, inc, strlen(inc));
+
+  // Resolve relative caller search paths against cwd before chdir(tmpdir)
+  // while keeping a trailing ':' so Kpathsea system defaults still apply.
   if (existing && existing[0])
   {
-    bool has_trailing_colon = existing[strlen(existing) - 1] == ':';
-    snprintf(value + pos, capacity - pos, "%s%s",
-             existing, has_trailing_colon ? "" : ":");
+    const char *cursor = existing;
+    for (;;)
+    {
+      const char *colon = strchr(cursor, ':');
+      size_t seg_len = colon ? (size_t)(colon - cursor) : strlen(cursor);
+      if (!colon && seg_len == 0)
+        break;
+      append_kpathsea_segment(value, capacity, &pos, cwd, cursor, seg_len);
+      if (!colon)
+        break;
+      cursor = colon + 1;
+    }
   }
 
   setenv(var, value, 1);
@@ -1013,12 +1229,12 @@ enum bibtex_outcome bibtex_run(fz_context *ctx,
                                bibtex_state_t *state,
                                const bibtex_env_t *env)
 {
-  if (state->unavailable)
+  if (state->unavailable || state->rerun_count >= MAX_BIBTEX_RERUNS)
     return BIBTEX_UNCHANGED;
 
   bibtex_plan_t plan;
   if (!collect_plan(ctx, env, &plan))
-    return BIBTEX_UNCHANGED;
+    return BIBTEX_NO_AUX;
 
   if (!plan.has_citations || !plan.has_bibdata || !plan.has_bibstyle)
   {
