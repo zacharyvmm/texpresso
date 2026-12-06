@@ -138,12 +138,18 @@ static bool engine_is_finishing(txp_engine *_self)
   return false;
 }
 
-static void engine_start_finishing(txp_engine *_self)
+static void engine_start_finishing(txp_engine *_self, bool bib_only)
 {
+  (void)bib_only;
 }
 
 static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
 {
+}
+
+static int engine_bib_rerun_state(txp_engine *_self)
+{
+  return BIB_RERUN_NONE;
 }
 
 txp_engine *txp_create_pdf_engine(fz_context *ctx, const char *pdf_path)

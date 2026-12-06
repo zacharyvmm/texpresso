@@ -102,6 +102,12 @@ struct tex_engine
 
   bool aux_dirty;
   bool finishing;
+  bool finishing_bib_only;
+  bool bib_detected;
+  bool bib_has_run;
+  bool bib_converged;
+  int bib_passes_remaining;
+  uint64_t bib_hash;
 };
 
 // Backtrackable process state & VFS representation
@@ -131,6 +137,38 @@ static char *last_index(char *path, char needle)
 
 TXP_ENGINE_DEF_CLASS;
 #define SELF struct tex_engine *self = (struct tex_engine*)_self
+
+static bool has_suffix(const char *str, const char *suffix)
+{
+  size_t slen = strlen(str);
+  size_t suflen = strlen(suffix);
+  return slen >= suflen && strcmp(str + slen - suflen, suffix) == 0;
+}
+
+static bool line_starts_with(const uint8_t *line, size_t len, const char *prefix)
+{
+  size_t plen = strlen(prefix);
+  return len >= plen && memcmp(line, prefix, plen) == 0;
+}
+
+static bool buffer_has_bib_cmd(const uint8_t *data, size_t len)
+{
+  size_t i = 0;
+  while (i < len)
+  {
+    size_t start = i;
+    while (i < len && data[i] != '\n')
+      i++;
+    size_t llen = i - start;
+    if (line_starts_with(data + start, llen, "\\citation{") ||
+        line_starts_with(data + start, llen, "\\bibdata{") ||
+        line_starts_with(data + start, llen, "\\bibstyle{"))
+      return true;
+    if (i < len && data[i] == '\n')
+      i++;
+  }
+  return false;
+}
 
 static void answer_query(fz_context *ctx, struct tex_engine *self, query_t *q);
 
@@ -198,6 +236,22 @@ static pid_t exec_xelatex(char *engine_path, bool use_texlive, const char *filen
 
   pid_t pid = exec_xelatex_generic(args, fd);
   fprintf(stderr, "[process] launched pid %d (using %s)\n", pid, engine_path);
+  return pid;
+}
+
+static pid_t exec_bibtex(char *engine_path, bool use_texlive, const char *aux_name, int *fd)
+{
+  char *args[] = {
+    engine_path,
+    (use_texlive ? "-texlive" : "-tectonic"),
+    "-bibtex",
+    "-texpresso",
+    (char*)aux_name,
+    NULL
+  };
+
+  pid_t pid = exec_xelatex_generic(args, fd);
+  fprintf(stderr, "[bibtex] launched pid %d for %s\n", pid, aux_name);
   return pid;
 }
 
@@ -819,7 +873,12 @@ static void answer_query(fz_context *ctx, struct tex_engine *self, query_t *q)
       else if (self->st.stdout.entry == e)
         editor_append(BUF_OUT, output_data(e), pos);
       else
+      {
         self->aux_dirty = true;
+        if (!self->bib_detected && has_suffix(e->path, ".aux") &&
+            buffer_has_bib_cmd(e->saved.data->data, e->saved.data->len))
+          self->bib_detected = true;
+      }
       a.tag = A_DONE;
       channel_write_answer(self->c, p->fd, &a);
       break;
@@ -987,6 +1046,10 @@ static void rollback_processes(fz_context *ctx, struct tex_engine *self, int rev
 {
   self->deferred.active = false;
   clear_convergence_stash(ctx, self);
+  self->finishing_bib_only = false;
+  self->bib_passes_remaining = 0;
+  if (self->bib_detected)
+    self->bib_converged = false;
 
   fprintf(
     stderr,
@@ -1414,6 +1477,16 @@ static void engine_notify_file_changes(txp_engine *_self,
                                        int offset)
 {
   SELF;
+  if (entry->is_bib_dep ||
+      has_suffix(entry->path, ".bib") ||
+      has_suffix(entry->path, ".bst"))
+  {
+    if (self->bib_detected)
+    {
+      self->bib_converged = false;
+      self->aux_dirty = true;
+    }
+  }
   rollback_add_change(ctx, self, entry, offset);
 }
 
@@ -1444,6 +1517,347 @@ static void reset_seen_for_respawn(struct tex_engine *self)
     e->seen = -1;
 }
 
+static uint64_t fnv1a_update(uint64_t h, const uint8_t *data, size_t len)
+{
+  for (size_t i = 0; i < len; i++)
+  {
+    h ^= data[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static bool aux_has_bib_commands(const fz_buffer *aux, bool *has_citation_out)
+{
+  bool has_bibdata = false, has_bibstyle = false, has_citation = false;
+  const uint8_t *data = aux->data;
+  size_t len = aux->len, i = 0;
+  while (i < len)
+  {
+    size_t start = i;
+    while (i < len && data[i] != '\n')
+      i++;
+    size_t llen = i - start;
+    if (line_starts_with(data + start, llen, "\\bibdata{"))
+      has_bibdata = true;
+    else if (line_starts_with(data + start, llen, "\\bibstyle{"))
+      has_bibstyle = true;
+    else if (line_starts_with(data + start, llen, "\\citation{"))
+      has_citation = true;
+    if (i < len && data[i] == '\n')
+      i++;
+  }
+  if (has_citation_out)
+    *has_citation_out = has_citation;
+  return has_bibdata && has_bibstyle;
+}
+
+static bool refresh_bib_dep(fz_context *ctx, struct tex_engine *self, fileentry_t *e)
+{
+  if (self->stream_mode || e->edit_data || e->fs_stat.st_ino == 0)
+    return false;
+
+  struct stat st;
+  char fs_path_buffer[1024];
+  const char *fs_path = lookup_path(self, e->path, fs_path_buffer, &st);
+  if (!fs_path || stat_same(&st, &e->fs_stat))
+    return false;
+
+  fz_buffer *buf = NULL;
+  fz_var(buf);
+  fz_try(ctx)
+  {
+    buf = fz_read_file(ctx, fs_path);
+  }
+  fz_catch(ctx)
+  {
+    return false;
+  }
+
+  e->fs_stat = st;
+  bool changed = !e->fs_data || e->fs_data->len != buf->len ||
+                 memcmp(e->fs_data->data, buf->data, buf->len) != 0;
+  if (e->fs_data)
+    fz_drop_buffer(ctx, e->fs_data);
+  e->fs_data = buf;
+  return changed;
+}
+
+static uint64_t compute_bib_hash(struct tex_engine *self)
+{
+  uint64_t combined = 14695981039346656037ULL;
+  fileentry_t *e;
+  for (int index = 0; (e = filesystem_scan(self->fs, &index));)
+  {
+    if (e->saved.level == FILE_WRITE && e->saved.data && has_suffix(e->path, ".aux"))
+    {
+      uint64_t h = 14695981039346656037ULL;
+      h = fnv1a_update(h, (const uint8_t *)e->path, strlen(e->path));
+      const uint8_t *data = e->saved.data->data;
+      size_t len = e->saved.data->len, i = 0;
+      while (i < len)
+      {
+        size_t start = i;
+        while (i < len && data[i] != '\n')
+          i++;
+        size_t llen = i - start;
+        if (line_starts_with(data + start, llen, "\\citation{") ||
+            line_starts_with(data + start, llen, "\\bibdata{") ||
+            line_starts_with(data + start, llen, "\\bibstyle{") ||
+            line_starts_with(data + start, llen, "\\@input{"))
+        {
+          h = fnv1a_update(h, data + start, llen);
+          uint8_t nl = '\n';
+          h = fnv1a_update(h, &nl, 1);
+        }
+        if (i < len && data[i] == '\n')
+          i++;
+      }
+      combined ^= h;
+    }
+    if (e->is_bib_dep)
+    {
+      fz_buffer *d = e->edit_data ? e->edit_data : e->fs_data;
+      uint64_t h = 14695981039346656037ULL;
+      h = fnv1a_update(h, (const uint8_t *)e->path, strlen(e->path));
+      if (d)
+        h = fnv1a_update(h, d->data, d->len);
+      combined ^= h;
+    }
+  }
+  return combined;
+}
+
+static void run_bibtex_for_aux(fz_context *ctx,
+                               struct tex_engine *self,
+                               const char *aux_path,
+                               bool *bbl_changed)
+{
+  *bbl_changed = false;
+
+  int fd = -1;
+  pid_t pid = exec_bibtex(self->engine_path, self->use_texlive, aux_path, &fd);
+  channel_t *bc = channel_new();
+
+  if (!channel_handshake(bc, fd))
+  {
+    fprintf(stderr, "[bibtex] handshake failed\n");
+    kill(pid, SIGTERM);
+    close(fd);
+    waitpid(pid, NULL, 0);
+    channel_free(bc);
+    return;
+  }
+
+  fz_buffer *in_bufs[MAX_FILES] = {0};
+  fileentry_t *in_entries[MAX_FILES] = {0};
+  fz_buffer *out_bufs[MAX_FILES] = {0};
+  char *out_paths[MAX_FILES] = {0};
+
+  query_t q;
+  while (channel_read_query(bc, fd, &q))
+  {
+    answer_t a;
+    switch (q.tag)
+    {
+      case Q_OPRD:
+      {
+        check_fid(q.open.fid);
+        fileentry_t *e = filesystem_lookup(self->fs, q.open.path);
+        fz_buffer *buf = NULL;
+
+        if (e && e->saved.level == FILE_WRITE && e->saved.data)
+        {
+          buf = e->saved.data;
+        }
+        else if (e && e->edit_data)
+        {
+          buf = e->edit_data;
+        }
+        else if (!self->stream_mode)
+        {
+          struct stat st;
+          char fs_path_buffer[1024];
+          const char *fs_path = lookup_path(self, q.open.path, fs_path_buffer, &st);
+          if (fs_path)
+          {
+            e = filesystem_lookup_or_create(ctx, self->fs, q.open.path);
+            if (!e->fs_data || !stat_same(&st, &e->fs_stat))
+            {
+              fz_buffer *nbuf = NULL;
+              fz_var(nbuf);
+              fz_try(ctx)
+              {
+                nbuf = fz_read_file(ctx, fs_path);
+              }
+              fz_catch(ctx)
+              {
+                nbuf = NULL;
+              }
+              if (nbuf)
+              {
+                if (e->fs_data)
+                  fz_drop_buffer(ctx, e->fs_data);
+                e->fs_data = nbuf;
+                e->fs_stat = st;
+              }
+            }
+            buf = e->fs_data;
+          }
+        }
+
+        if (!buf)
+        {
+          a.tag = A_PASS;
+          channel_write_answer(bc, fd, &a);
+        }
+        else
+        {
+          if (e && (q.open.kind == TXP_KIND_BIB || q.open.kind == TXP_KIND_BST ||
+                    has_suffix(e->path, ".bib") || has_suffix(e->path, ".bst")))
+            e->is_bib_dep = true;
+          in_bufs[q.open.fid] = buf;
+          in_entries[q.open.fid] = e;
+          int n = strlen(q.open.path);
+          a.tag = A_OPEN;
+          a.open.path_len = n;
+          memmove(channel_get_buffer(bc, n), q.open.path, n);
+          channel_write_answer(bc, fd, &a);
+        }
+        break;
+      }
+      case Q_OPWR:
+      {
+        check_fid(q.open.fid);
+        out_bufs[q.open.fid] = fz_new_buffer(ctx, 1024);
+        out_paths[q.open.fid] = strdup(q.open.path);
+        int n = strlen(q.open.path);
+        a.tag = A_OPEN;
+        a.open.path_len = n;
+        memmove(channel_get_buffer(bc, n), q.open.path, n);
+        channel_write_answer(bc, fd, &a);
+        break;
+      }
+      case Q_READ:
+      {
+        check_fid(q.read.fid);
+        fz_buffer *buf = in_bufs[q.read.fid];
+        ssize_t n = 0;
+        if (buf && q.read.pos < (int)buf->len)
+        {
+          n = q.read.size;
+          if (n > (ssize_t)buf->len - q.read.pos)
+            n = (ssize_t)buf->len - q.read.pos;
+          memmove(channel_get_buffer(bc, n), buf->data + q.read.pos, n);
+        }
+        a.tag = A_READ;
+        a.read.size = (int)n;
+        channel_write_answer(bc, fd, &a);
+        break;
+      }
+      case Q_APND:
+      {
+        if (q.apnd.fid == -1)
+        {
+          fprintf(stderr, "[bibtex] %.*s", q.apnd.size, q.apnd.buf);
+        }
+        else
+        {
+          check_fid(q.apnd.fid);
+          if (out_bufs[q.apnd.fid])
+            fz_append_data(ctx, out_bufs[q.apnd.fid], q.apnd.buf, q.apnd.size);
+        }
+        a.tag = A_DONE;
+        channel_write_answer(bc, fd, &a);
+        break;
+      }
+      case Q_CLOS:
+      {
+        check_fid(q.clos.fid);
+        int fid = q.clos.fid;
+        if (out_bufs[fid])
+        {
+          if (out_paths[fid] && has_suffix(out_paths[fid], ".bbl"))
+          {
+            fileentry_t *e = filesystem_lookup_or_create(ctx, self->fs, out_paths[fid]);
+            if (e->edit_data && !e->edit_data_from_bibtex && !e->edit_data_from_convergence)
+            {
+              fz_drop_buffer(ctx, out_bufs[fid]);
+            }
+            else
+            {
+              fz_buffer *prev = e->edit_data ? e->edit_data : e->fs_data;
+              bool changed = !prev || prev->len != out_bufs[fid]->len ||
+                             memcmp(prev->data, out_bufs[fid]->data, prev->len) != 0;
+              if (changed)
+                *bbl_changed = true;
+              if (e->edit_data)
+                fz_drop_buffer(ctx, e->edit_data);
+              e->edit_data = out_bufs[fid];
+              e->edit_data_from_bibtex = true;
+              e->edit_data_from_convergence = false;
+              fprintf(stderr, "[bibtex] generated %s (%d bytes, changed=%d)\n",
+                      e->path, (int)e->edit_data->len, changed ? 1 : 0);
+            }
+          }
+          else
+          {
+            fz_drop_buffer(ctx, out_bufs[fid]);
+          }
+          out_bufs[fid] = NULL;
+          free(out_paths[fid]);
+          out_paths[fid] = NULL;
+        }
+        else
+        {
+          in_bufs[fid] = NULL;
+          in_entries[fid] = NULL;
+        }
+        a.tag = A_DONE;
+        channel_write_answer(bc, fd, &a);
+        break;
+      }
+      case Q_SIZE:
+      {
+        check_fid(q.size.fid);
+        fz_buffer *buf = in_bufs[q.size.fid];
+        a.tag = A_SIZE;
+        a.size.size = buf ? (uint32_t)buf->len : 0;
+        channel_write_answer(bc, fd, &a);
+        break;
+      }
+      case Q_MTIM:
+      {
+        check_fid(q.mtim.fid);
+        fileentry_t *e = in_entries[q.mtim.fid];
+        a.tag = A_MTIM;
+        a.mtim.mtime = e ? (uint32_t)e->fs_stat.st_mtime : 0;
+        channel_write_answer(bc, fd, &a);
+        break;
+      }
+      case Q_SEEN:
+        break;
+      default:
+        a.tag = A_PASS;
+        channel_write_answer(bc, fd, &a);
+        break;
+    }
+    channel_flush(bc, fd);
+  }
+
+  for (int i = 0; i < MAX_FILES; i++)
+  {
+    if (out_bufs[i])
+      fz_drop_buffer(ctx, out_bufs[i]);
+    free(out_paths[i]);
+  }
+
+  close(fd);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  channel_free(bc);
+}
+
 static bool engine_aux_dirty(txp_engine *_self)
 {
   SELF;
@@ -1456,15 +1870,26 @@ static bool engine_is_finishing(txp_engine *_self)
   return self->finishing;
 }
 
+static int engine_bib_rerun_state(txp_engine *_self)
+{
+  SELF;
+  if (self->finishing || !self->bib_detected || self->bib_converged)
+    return BIB_RERUN_NONE;
+  if (!self->bib_has_run)
+    return BIB_RERUN_NOW;
+  return BIB_RERUN_IDLE;
+}
+
 // Mark the engine as needing to run to end-of-document. The main loop
 // keeps calling engine_step (because need_advance honours is_finishing),
 // so the engine processes its remaining queries between SDL events —
 // UI stays responsive. When the engine closes its socket, status flips
 // to DOC_TERMINATED and finish_convergence does the post-pass work.
-static void engine_start_finishing(txp_engine *_self)
+static void engine_start_finishing(txp_engine *_self, bool bib_only)
 {
   SELF;
   self->finishing = true;
+  self->finishing_bib_only = bib_only;
 }
 
 static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
@@ -1475,24 +1900,96 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
   if (engine_get_status(_self) != DOC_TERMINATED)
     return;
 
+  bool bib_only = self->finishing_bib_only;
   self->finishing = false;
+  self->finishing_bib_only = false;
 
-  bool converged = true;
+  // Check if any written .aux requests BibTeX (\bibdata + \bibstyle).
+  fileentry_t *bib_aux = NULL;
+  bool any_citation = false;
   fileentry_t *e;
   for (int index = 0; (e = filesystem_scan(self->fs, &index));)
   {
-    if (e->saved.level != FILE_WRITE || !e->saved.data)
-      continue;
-    if (is_system_output(e->path))
-      continue;
-    bool stashed_match = e->edit_data && e->edit_data_from_convergence
-                         && e->saved.data->len == e->edit_data->len
-                         && memcmp(e->saved.data->data, e->edit_data->data,
-                                   e->saved.data->len) == 0;
-    if (!stashed_match)
+    if (e->is_bib_dep)
+      refresh_bib_dep(ctx, self, e);
+    if (e->saved.level == FILE_WRITE && e->saved.data && has_suffix(e->path, ".aux"))
     {
-      converged = false;
-      break;
+      bool has_cit = false;
+      if (aux_has_bib_commands(e->saved.data, &has_cit))
+        bib_aux = e;
+      if (has_cit)
+        any_citation = true;
+    }
+  }
+
+  bool bbl_changed = false;
+  if (bib_aux && any_citation)
+  {
+    uint64_t hash = compute_bib_hash(self);
+    if (!self->bib_has_run || hash != self->bib_hash)
+    {
+      run_bibtex_for_aux(ctx, self, bib_aux->path, &bbl_changed);
+      // Recompute after BibTeX opened and tagged .bib/.bst dependencies.
+      self->bib_hash = compute_bib_hash(self);
+      self->bib_has_run = true;
+    }
+  }
+  else if (self->bib_detected)
+  {
+    // Citations present without \bibliography/\bibliographystyle: nothing for BibTeX to do.
+    self->bib_has_run = true;
+    self->bib_converged = true;
+  }
+
+  bool bib_needs_respawn = false;
+  bool continue_finishing = false;
+  if (bbl_changed)
+  {
+    // Pass 1 -> Pass 2: BibTeX generated/updated .bbl.
+    // Run Pass 2 straight to end-of-doc so XeTeX reads .bbl and writes \bibcite to .aux.
+    self->bib_passes_remaining = 1;
+    self->bib_converged = false;
+    bib_needs_respawn = true;
+    continue_finishing = true;
+  }
+  else if (self->bib_passes_remaining > 0)
+  {
+    // Pass 2 -> Pass 3: Pass 2 wrote \bibcite to .aux.
+    // Respawn once more so Pass 3 displays resolved \cite labels, then stay lazy.
+    self->bib_passes_remaining--;
+    bib_needs_respawn = true;
+    if (self->bib_passes_remaining == 0)
+      self->bib_converged = true;
+    else
+      continue_finishing = true;
+  }
+  else if (bib_aux)
+  {
+    self->bib_converged = true;
+  }
+
+  bool converged = true;
+  if (bib_needs_respawn)
+  {
+    converged = false;
+  }
+  else if (!bib_only)
+  {
+    for (int index = 0; (e = filesystem_scan(self->fs, &index));)
+    {
+      if (e->saved.level != FILE_WRITE || !e->saved.data)
+        continue;
+      if (is_system_output(e->path))
+        continue;
+      bool stashed_match = e->edit_data && e->edit_data_from_convergence
+                           && e->saved.data->len == e->edit_data->len
+                           && memcmp(e->saved.data->data, e->edit_data->data,
+                                     e->saved.data->len) == 0;
+      if (!stashed_match)
+      {
+        converged = false;
+        break;
+      }
     }
   }
 
@@ -1523,8 +2020,7 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
       continue;
     if (is_system_output(e->path))
       continue;
-    // Don't clobber edit_data the editor pushed (interpret_open sets
-    // edit_data without the convergence flag).
+    // Don't clobber edit_data the editor pushed or BibTeX generated.
     if (e->edit_data && !e->edit_data_from_convergence)
       continue;
     if (e->edit_data)
@@ -1546,6 +2042,11 @@ static void engine_finish_convergence(txp_engine *_self, fz_context *ctx)
 
   prepare_process(ctx, self);
   self->aux_dirty = false;
+  if (continue_finishing)
+  {
+    self->finishing = true;
+    self->finishing_bib_only = bib_only;
+  }
 }
 
 static void engine_begin_changes(txp_engine *_self, fz_context *ctx)
@@ -1561,6 +2062,13 @@ static void engine_detect_changes(txp_engine *_self, fz_context *ctx)
   fileentry_t *e;
   for (int index = 0; (e = filesystem_scan(self->fs, &index));)
   {
+    if (e->is_bib_dep && refresh_bib_dep(ctx, self, e))
+    {
+      fprintf(stderr, "[bibtex] dependency %s changed on disk\n", e->path);
+      self->bib_converged = false;
+      self->aux_dirty = true;
+      continue;
+    }
     int changed = scan_entry(ctx, self, e);
     if (changed > -1)
       rollback_add_change(ctx, self, e, changed);

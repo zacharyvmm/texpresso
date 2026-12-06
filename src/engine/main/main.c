@@ -17,6 +17,7 @@
 #include "texpresso_protocol.h"
 #include "common.h"
 #include "../engine/xetex-xetexd.h"
+#include "bibtex_bindings.h"
 #define LOG 0
 
 /**
@@ -41,6 +42,9 @@ txp_client *texpresso = NULL;
 
 // Generate a new format file
 bool regenerate_format = 0;
+
+// Run BibTeX instead of XeTeX
+bool run_bibtex = 0;
 
 // A file in which dependencies are recorded (or NULL if not necessary)
 FILE *dependency_tape;
@@ -226,9 +230,20 @@ ttbc_input_handle_t *ttstub_input_open(const char *path,
   if (texpresso)
   {
     txp_file_id id = next_id();
+    enum txp_file_kind kind = kind_of_ttbc_format(format);
 
-    char *ipath =
-      txp_open(texpresso, id, path, kind_of_ttbc_format(format), TXP_READ);
+    char *ipath = txp_open(texpresso, id, path, kind, TXP_READ);
+    if (!ipath &&
+        (format == TTBC_FILE_FORMAT_BIB || format == TTBC_FILE_FORMAT_BST))
+    {
+      char tmp[PATH_MAX + 1];
+      for (const char **exts = format_extensions(format); !ipath && *exts;
+           exts++)
+      {
+        snprintf(tmp, sizeof(tmp), "%s%s", path, *exts);
+        ipath = txp_open(texpresso, id, tmp, kind, TXP_READ);
+      }
+    }
 
     if (ipath)
     {
@@ -594,15 +609,19 @@ static ttbc_output_handle_t *file_as_output(FILE *h)
 static txp_file_id output_as_txp(ttbc_output_handle_t *p)
 {
   uintptr_t h = (uintptr_t)p;
-  if (!texpresso || (h > 1024 && h != (uintptr_t)-1)) abort();
-  return h;
+  if (!texpresso) abort();
+  if (h == (uintptr_t)-1)
+    return -1;
+  if (h == 0 || h > 1024) abort();
+  return (txp_file_id)(h - 1);
 }
 
 static ttbc_output_handle_t *txp_as_output(txp_file_id h)
 {
-  uintptr_t p = h;
   if (!texpresso) abort();
-  return (void *)p;
+  if (h == -1)
+    return (void *)(uintptr_t)-1;
+  return (void *)(uintptr_t)(h + 1);
 }
 
 
@@ -619,9 +638,14 @@ int ttstub_output_flush(ttbc_output_handle_t *handle)
 
 int ttstub_output_close(ttbc_output_handle_t *handle)
 {
+  if (!handle)
+    return 0;
   if (texpresso)
   {
-    txp_close(texpresso, output_as_txp(handle));
+    txp_file_id id = output_as_txp(handle);
+    txp_close(texpresso, id);
+    if (id >= 0)
+      release_id(id);
     return 0;
   }
   else
@@ -838,14 +862,15 @@ static void usage(char *argv0)
 {
   fprintf(
       stderr,
-      "Usage: %s [-texlive] [-tectonic] [-texpresso] [-regenerate-format] "
-      "<path.tex>\n"
-      "Run XeTeX engine on <path.tex> using packages from a TeX distribution.\n"
+      "Usage: %s [-texlive] [-tectonic] [-texpresso] [-bibtex] [-regenerate-format] "
+      "<path.tex|path.aux>\n"
+      "Run XeTeX (or BibTeX with -bibtex) using packages from a TeX distribution.\n"
       "\n"
       "Options:\n"
       "  -texlive     Use TeXlive packages (need kpsewhich command)\n"
       "  -tectonic    Use Tectonic packages (need tectonic command)\n"
       "  -texpresso   Internal (route I/O through TeXpresso)\n"
+      "  -bibtex      Run BibTeX engine on <path.aux>\n"
       "  -regenerate-format  Force generation of a fresh format file\n"
       "Default: try TeXlive first, then Tectonic, then fails\n",
       argv0);
@@ -962,6 +987,8 @@ int main(int argc, char **argv)
         use_texlive = 1;
       else if (strcmp(argv[i], "-texpresso") == 0)
         use_texpresso = 1;
+      else if (strcmp(argv[i], "-bibtex") == 0)
+        run_bibtex = 1;
       else if (strcmp(argv[i], "-regenerate-format") == 0)
         regenerate_format = 1;
       else if (strcmp(argv[i], "--") == 0)
@@ -1034,12 +1061,15 @@ int main(int argc, char **argv)
   else
     fprintf(stderr, "Using Tectonic.\n");
 
-  // Generate format if necessary
-  format_name = "xelatex.ini";
-  if (!validate_format() && !bootstrap_format())
+  // Generate format if necessary (XeTeX mode only)
+  if (!run_bibtex)
   {
-    fprintf(stderr, "Failed to generate format.\n");
-    return 1;
+    format_name = "xelatex.ini";
+    if (!validate_format() && !bootstrap_format())
+    {
+      fprintf(stderr, "Failed to generate format.\n");
+      return 1;
+    }
   }
 
   // Initialize TeXpresso if necessary
@@ -1061,16 +1091,44 @@ int main(int argc, char **argv)
       fprintf(stderr, "Failed to connect to TeXpresso.\n");
       return 1;
     }
-    synctex_enabled = 1;
-    synctex_texpresso_extension = 1;
+    if (!run_bibtex)
+    {
+      synctex_enabled = 1;
+      synctex_texpresso_extension = 1;
+    }
   }
 
-  // Generate document
+  // Generate document or run BibTeX
   if (!doc_path)
   {
-    fprintf(stderr, "Expecting a .tex input file.\n");
+    fprintf(stderr, "Expecting an input file.\n");
     usage(argv[0]);
     return 1;
+  }
+
+  if (run_bibtex)
+  {
+    BibtexConfig cfg = { .min_crossrefs = 2 };
+    tt_history_t result = tt_engine_bibtex_main(&cfg, doc_path);
+    if (texpresso)
+      txp_flush(texpresso);
+    fprintf(stderr, "BibTeX execution: ");
+    switch (result)
+    {
+      case HISTORY_SPOTLESS:
+        fprintf(stderr, "Spotless execution.\n");
+        break;
+      case HISTORY_WARNING_ISSUED:
+        fprintf(stderr, "Warnings issued.\n");
+        break;
+      case HISTORY_ERROR_ISSUED:
+        fprintf(stderr, "Errors issued.\n");
+        break;
+      case HISTORY_FATAL_ERROR:
+        fprintf(stderr, "Aborted with a fatal error.\n");
+        break;
+    }
+    return (result == HISTORY_SPOTLESS || result == HISTORY_WARNING_ISSUED) ? 0 : 1;
   }
 
   in_initex_mode = false;

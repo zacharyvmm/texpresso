@@ -39,10 +39,10 @@ PKG_CONFIG=pkg-config
 ## Build configuration
 
 PKG=freetype2 harfbuzz graphite2 fontconfig libpng $(PKGSYS)
-CFLAGS = -Iinclude -Ilayout -Idpx $(shell $(PKG_CONFIG) $(PKG) --cflags) $(_CFLAGS) $(_FLAGS) $(CSYSFLAGS)
+CFLAGS = -Iinclude -Ilayout -Idpx -Ibibtex $(shell $(PKG_CONFIG) $(PKG) --cflags) $(_CFLAGS) $(_FLAGS) $(CSYSFLAGS)
 CXXFLAGS = -std=c++17 $(CFLAGS) $(_CXXFLAGS)
 LDFLAGS = $(_LDFLAGS) -lm -lz $(shell $(PKG_CONFIG) $(PKG) --libs) $(_LDFLAGS) $(_FLAGS) $(LDSYSFLAGS)
-DIRS=engine layout dpx main
+DIRS=engine layout dpx bibtex main
 
 
 ## Internal variables

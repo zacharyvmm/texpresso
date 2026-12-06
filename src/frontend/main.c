@@ -843,11 +843,15 @@ static void interpret_open(struct persistent_state *ps,
       fz_resize_buffer(ps->ctx, e->edit_data, size + 128);
     e->edit_data->len = size;
     memcpy(e->edit_data->data, data, size);
+    e->edit_data_from_convergence = false;
+    e->edit_data_from_bibtex = false;
   }
   else
   {
     fprintf(stderr, "[command] open %s: new file\n", path);
     e->edit_data = fz_new_buffer_from_copied_data(ps->ctx, data, size);
+    e->edit_data_from_convergence = false;
+    e->edit_data_from_bibtex = false;
     if (e->fs_data)
       changed = find_diff(e->fs_data, data, size);
     else if (e->seen >= 0)
@@ -963,14 +967,14 @@ static void interpret_register(struct persistent_state *ps,
   fprintf(stderr, "[command] register %s: marked as promised\n", path);
 }
 
-static void interpret_command(struct persistent_state *ps,
+static bool interpret_command(struct persistent_state *ps,
                               ui_state *ui,
                               vstack *stack,
                               val command)
 {
   struct editor_command cmd;
   if (!editor_parse(ps->ctx, stack, command, &cmd))
-    return;
+    return false;
 
   switch (cmd.tag)
   {
@@ -992,15 +996,15 @@ static void interpret_command(struct persistent_state *ps,
       }
       else
         interpret_open(ps, ui, cmd.open.path, cmd.open.data, cmd.open.length);
-      break;
+      return true;
 
     case EDIT_CLOSE:
       interpret_close(ps, ui, cmd.close.path);
-      break;
+      return true;
 
     case EDIT_CHANGE:
       interpret_change(ps, ui, &cmd.change);
-      break;
+      return true;
 
     case EDIT_THEME:
     {
@@ -1135,6 +1139,7 @@ static void interpret_command(struct persistent_state *ps,
       schedule_event(SCAN_EVENT);
       break;
   }
+  return false;
 }
 
 static void sync_fullscreen_state(struct fullscreen_state *fs,
@@ -1321,7 +1326,8 @@ bool texpresso_main(struct persistent_state *ps)
           for (int i = 0; i < n_cmds; i++)
           {
             val cmd = val_array_get(ps->ctx, cmd_stack, cmds, i);
-            interpret_command(ps, ui, cmd_stack, cmd);
+            if (interpret_command(ps, ui, cmd_stack, cmd))
+              rerun_count = 0;
           }
         }
       }
@@ -1359,11 +1365,20 @@ bool texpresso_main(struct persistent_state *ps)
       // wait) so it triggers even during active compilation cycles.
       bool aux_ready = !send(is_finishing, ui->eng)
                        && send(aux_dirty, ui->eng);
+      int bib_state = send(bib_rerun_state, ui->eng);
       if (ps->rerun_once_pending && aux_ready)
       {
         ps->rerun_once_pending = false;
         fprintf(stderr, "[rerun] on-demand: finishing pass\n");
-        send(start_finishing, ui->eng);
+        send(start_finishing, ui->eng, false);
+        schedule_event(RELOAD_EVENT);
+        continue;
+      }
+      if (bib_state == BIB_RERUN_NOW && rerun_count < MAX_RERUNS)
+      {
+        rerun_count++;
+        fprintf(stderr, "[bibtex] initial bibliography pass\n");
+        send(start_finishing, ui->eng, !ps->rerun_enabled);
         schedule_event(RELOAD_EVENT);
         continue;
       }
@@ -1375,9 +1390,9 @@ bool texpresso_main(struct persistent_state *ps)
         if (!stdin_eof)
           wakeup_poll_thread(poll_stdin_pipe, 'c');
 
-        bool rerun_eligible = ps->rerun_enabled
-                              && rerun_count < MAX_RERUNS
-                              && aux_ready;
+        bool rerun_eligible = ((ps->rerun_enabled && aux_ready)
+                               || bib_state == BIB_RERUN_IDLE)
+                              && rerun_count < MAX_RERUNS;
         if (rerun_eligible)
           has_event = SDL_WaitEventTimeout(&e, T_IDLE_MS);
         else
@@ -1389,7 +1404,7 @@ bool texpresso_main(struct persistent_state *ps)
             rerun_count++;
             fprintf(stderr, "[rerun] idle %dms: finishing pass %d/%d\n",
                     T_IDLE_MS, rerun_count, MAX_RERUNS);
-            send(start_finishing, ui->eng);
+            send(start_finishing, ui->eng, !ps->rerun_enabled);
             schedule_event(RELOAD_EVENT);
             continue;
           }
@@ -1650,6 +1665,7 @@ bool texpresso_main(struct persistent_state *ps)
           send(begin_changes, ui->eng, ps->ctx);
           flush_changes(ps, ui);
           send(detect_changes, ui->eng, ps->ctx);
+          rerun_count = 0;
           if (send(end_changes, ui->eng, ps->ctx))
           {
             if (!ps->paused)
@@ -1687,6 +1703,8 @@ bool texpresso_main(struct persistent_state *ps)
       }
     }
     if (ps->initialize_only &&
+        !send(is_finishing, ui->eng) &&
+        send(bib_rerun_state, ui->eng) != BIB_RERUN_NOW &&
         (send(page_count, ui->eng) > 0 ||
          (send(get_status, ui->eng) == DOC_TERMINATED && stdin_eof)))
     {

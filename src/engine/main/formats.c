@@ -6,6 +6,8 @@
 // It is common to omit file extensions in TeX ecosystem :)
 // ... We need to guess them.
 
+const char *exts_bib[]       = {".bib", NULL};
+const char *exts_bst[]       = {".bst", NULL};
 const char *exts_enc[]       = {".enc", NULL};
 const char *exts_font_map[]  = {".map", NULL};
 const char *exts_tfm[]       = {".tfm", NULL};
@@ -21,6 +23,8 @@ const char **format_extensions(ttbc_file_format format)
 {
     switch (format)
     {
+        case TTBC_FILE_FORMAT_BIB:       return exts_bib;
+        case TTBC_FILE_FORMAT_BST:       return exts_bst;
         case TTBC_FILE_FORMAT_ENC:       return exts_enc;
         case TTBC_FILE_FORMAT_FONT_MAP:  return exts_font_map;
         case TTBC_FILE_FORMAT_TFM:       return exts_tfm;

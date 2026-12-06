@@ -53,6 +53,8 @@ typedef struct fileentry_s {
   fz_buffer *edit_data;
   bool promised;
   bool edit_data_from_convergence;
+  bool edit_data_from_bibtex;
+  bool is_bib_dep;
 
   // State observed and/or produced by TeX process
   struct {

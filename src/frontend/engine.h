@@ -56,6 +56,12 @@ typedef enum {
   DOC_TERMINATED
 } txp_engine_status;
 
+enum bib_rerun_state {
+  BIB_RERUN_NONE = 0,
+  BIB_RERUN_IDLE = 1,
+  BIB_RERUN_NOW  = 2,
+};
+
 struct txp_engine_s {
   struct txp_engine_class *_class;
 };
@@ -76,8 +82,9 @@ struct txp_engine_class
   void (*notify_file_changes)(txp_engine *self, fz_context *ctx, fileentry_t *entry, int offset);
   bool (*aux_dirty)(txp_engine *self);
   bool (*is_finishing)(txp_engine *self);
-  void (*start_finishing)(txp_engine *self);
+  void (*start_finishing)(txp_engine *self, bool bib_only);
   void (*finish_convergence)(txp_engine *self, fz_context *ctx);
+  int (*bib_rerun_state)(txp_engine *self);
 };
 
 #define TXP_ENGINE_DEF_CLASS                                                \
@@ -99,9 +106,10 @@ struct txp_engine_class
                                          fileentry_t *entry, int offset);   \
   static bool engine_aux_dirty(txp_engine *_self);                          \
   static bool engine_is_finishing(txp_engine *_self);                       \
-  static void engine_start_finishing(txp_engine *_self);                    \
+  static void engine_start_finishing(txp_engine *_self, bool bib_only);     \
   static void engine_finish_convergence(txp_engine *_self,                  \
                                         fz_context *ctx);                   \
+  static int engine_bib_rerun_state(txp_engine *_self);                     \
                                                                             \
   static struct txp_engine_class _class = {                                 \
       .destroy = engine_destroy,                                            \
@@ -120,6 +128,7 @@ struct txp_engine_class
       .is_finishing = engine_is_finishing,                                  \
       .start_finishing = engine_start_finishing,                            \
       .finish_convergence = engine_finish_convergence,                      \
+      .bib_rerun_state = engine_bib_rerun_state,                            \
   }
 
 #endif // GENERIC_ENGINE_H_
